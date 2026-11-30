@@ -716,6 +716,74 @@ class TestPhishingAnalyzer(unittest.TestCase):
             with si.acquire_scan_lock(lock_path) as third:
                 self.assertTrue(third)
 
+    def test_watermark_tracks_seen_ids_and_resets_on_newer_timestamp(self) -> None:
+        state: dict = {"accounts": {}}
+        self.assertTrue(
+            si.update_account_watermark(state, "Acc", "2026-12-01 08:00:00", ["101"])
+        )
+        self.assertEqual(state["accounts"]["Acc"]["last_seen_ids"], ["101"])
+
+        # 同一秒で別のメッセージIDを追加するとマージされる
+        self.assertTrue(
+            si.update_account_watermark(state, "Acc", "2026-12-01 08:00:00", ["102"])
+        )
+        self.assertEqual(state["accounts"]["Acc"]["last_seen_ids"], ["101", "102"])
+
+        # すでに同じIDのみなら更新不要
+        self.assertFalse(
+            si.update_account_watermark(state, "Acc", "2026-12-01 08:00:00", ["101"])
+        )
+
+        # より新しい秒に進んだら last_seen_ids は新しい秒のIDだけに更新
+        self.assertTrue(
+            si.update_account_watermark(state, "Acc", "2026-12-01 08:00:05", ["200"])
+        )
+        self.assertEqual(state["accounts"]["Acc"]["last_seen_ids"], ["200"])
+
+    def test_log_trim_and_warn_only_history_filtering(self) -> None:
+        from mail_phishing_filter import storage as st
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "history.jsonl"
+            # 15件書いて上限5件でトリムされること
+            entries = [{"recommended_action": "JUNK", "i": i} for i in range(15)]
+            st.append_history_batch(entries, log_path=log_path, max_entries=5)
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 5)
+            self.assertEqual(json.loads(lines[0])["i"], 10)
+            self.assertEqual(json.loads(lines[-1])["i"], 14)
+
+    def test_private_permissions_no_to_field_and_secret_masking(self) -> None:
+        from mail_phishing_filter import storage as st
+        import stat
+
+        def secret_leaking_error(*args, **kwargs):
+            raise RuntimeError("Request failed with key=AIzaSyDummySecretKeyValue1234567890")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "priv_cfg"
+            db_path = cfg_dir / "cache.sqlite3"
+            log_path = cfg_dir / "history.jsonl"
+
+            res = pa.analyze_email_bytes(
+                SAMPLE_PHISHING_EML,
+                dict(pa.DEFAULT_CONFIG),
+                api_key="dummy-key",
+                use_cache=True,
+                write_log=False,
+                cache_db_path=db_path,
+                caller_fn=secret_leaking_error,
+            )
+            # 宛先(to)は保存レコードに含まれず、APIキー文字列はマスクされること
+            self.assertNotIn("to", res)
+            self.assertNotIn("AIzaSyDummySecretKeyValue", res["reason"])
+            self.assertIn("<REDACTED>", res["reason"])
+
+            st.append_history_batch([res], log_path=log_path)
+            self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

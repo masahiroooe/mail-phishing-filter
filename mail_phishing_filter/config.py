@@ -42,12 +42,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "whitelist_addresses": [],
     "whitelist_require_auth": True,
     "notify_on_junk": True,
+    "log_level": "warn",          # "warn"（JUNK/SUSPICIOUS/ERRORのみ記録） | "all"（OK含む全件）
+    "history_max_entries": 1000,  # history.jsonl の最大保持件数（無限肥大防止）
     "dry_run": False,
 }
 
 
 def ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
 
 
 def load_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
@@ -70,6 +76,7 @@ def save_default_config_if_missing(config_path: Path = CONFIG_PATH) -> None:
                 json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+            os.chmod(config_path, 0o600)
     except OSError:
         pass
 

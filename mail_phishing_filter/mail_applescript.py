@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -75,6 +76,8 @@ on run argv
 	set cutoffIso to item 3 of argv
 	set outDir to item 4 of argv
 	set timeoutSec to (item 5 of argv) as integer
+	set seenIdsWrapped to ""
+	if (count of argv) >= 6 then set seenIdsWrapped to item 6 of argv
 	set outLines to {}
 
 	with timeout of timeoutSec seconds
@@ -135,8 +138,17 @@ on run argv
 					end if
 
 					if shouldTake then
-						set fetchedCount to fetchedCount + 1
 						set mid to (id of m) as text
+						-- 同一秒の既処理メッセージIDは .eml ダンプ自体をスキップ（無駄な負荷・ログをゼロ化）
+						if cutoffIso is not "" and recvIso is cutoffIso and seenIdsWrapped is not "" then
+							if seenIdsWrapped contains ("," & mid & ",") then
+								set shouldTake to false
+							end if
+						end if
+					end if
+
+					if shouldTake then
+						set fetchedCount to fetchedCount + 1
 						set emlName to "msg_" & fetchedCount & "_" & mid & ".eml"
 						set emlPath to outDir & "/" & emlName
 						my writeUTF8File(emlPath, source of m)
@@ -328,26 +340,53 @@ def load_scan_state(state_path: Path = STATE_PATH) -> dict[str, Any]:
 
 def save_scan_state(state: dict[str, Any], state_path: Path = STATE_PATH) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(state_path.parent, 0o700)
+    except OSError:
+        pass
     state_path.write_text(
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    try:
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
 
 
 def update_account_watermark(
-    state: dict[str, Any], account_name: str, newest_received_iso: str
+    state: dict[str, Any],
+    account_name: str,
+    newest_received_iso: str,
+    seen_ids_at_newest: list[str] | None = None,
 ) -> bool:
-    """アカウントの最新受信日時(YYYY-MM-DD HH:MM:SS)をより新しい値で更新する。"""
+    """アカウントの最新受信日時と、その同一秒に処理済みのメッセージID一覧を更新する。"""
     if not account_name or not newest_received_iso:
         return False
     accounts = state.setdefault("accounts", {})
-    prev = accounts.get(account_name, {}).get("last_received_iso", "")
-    if newest_received_iso > prev:
+    prev_entry = accounts.get(account_name, {})
+    prev_iso = prev_entry.get("last_received_iso", "")
+    prev_ids = list(prev_entry.get("last_seen_ids", []))
+    clean_ids = sorted({str(i) for i in (seen_ids_at_newest or []) if str(i).isdigit()})
+
+    if newest_received_iso > prev_iso:
         accounts[account_name] = {
             "last_received_iso": newest_received_iso,
+            "last_seen_ids": clean_ids[-50:],
             "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         return True
+
+    if newest_received_iso == prev_iso and clean_ids:
+        merged = sorted(set(prev_ids) | set(clean_ids))[-50:]
+        if merged != prev_ids:
+            accounts[account_name] = {
+                "last_received_iso": prev_iso,
+                "last_seen_ids": merged,
+                "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            return True
+
     return False
 
 
@@ -404,11 +443,21 @@ def parse_dump_lines(raw: str, expected_dir: str | Path) -> list[dict[str, str]]
 
 
 def dump_account_inbox(
-    account_name: str, limit: int, cutoff_iso: str, out_dir: str, timeout: int
+    account_name: str,
+    limit: int,
+    cutoff_iso: str,
+    out_dir: str,
+    timeout: int,
+    seen_ids_at_cutoff: list[str] | None = None,
 ) -> list[dict[str, str]]:
+    wrapped_ids = ""
+    if seen_ids_at_cutoff:
+        clean = [str(i) for i in seen_ids_at_cutoff if str(i).isdigit()]
+        if clean:
+            wrapped_ids = "," + ",".join(clean) + ","
     raw = run_osascript(
         DUMP_ACCOUNT_INBOX_SCRIPT,
-        [account_name, str(limit), cutoff_iso, out_dir, str(timeout)],
+        [account_name, str(limit), cutoff_iso, out_dir, str(timeout), wrapped_ids],
         timeout=timeout,
     )
     return parse_dump_lines(raw, out_dir)

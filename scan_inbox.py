@@ -35,8 +35,27 @@ from mail_phishing_filter.mail_applescript import (
     send_macos_notification,
     update_account_watermark,
 )
+from mail_phishing_filter.storage import trim_text_log
 
 LOCK_PATH = CONFIG_DIR / "scan.lock"
+AUTO_SCAN_LOG_PATH = CONFIG_DIR / "auto_scan.log"
+
+__all__ = [
+    "APPLY_ACCOUNT_ACTIONS_SCRIPT",
+    "DUMP_ACCOUNT_INBOX_SCRIPT",
+    "DUMP_SELECTED_SCRIPT",
+    "LIST_ACCOUNTS_SCRIPT",
+    "STATE_PATH",
+    "acquire_scan_lock",
+    "load_scan_state",
+    "main",
+    "save_scan_state",
+    "update_account_watermark",
+]
+
+
+def _now_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 @contextmanager
@@ -65,18 +84,6 @@ def acquire_scan_lock(lock_path: Path = LOCK_PATH) -> Iterator[bool]:
         finally:
             fh.close()
 
-__all__ = [
-    "APPLY_ACCOUNT_ACTIONS_SCRIPT",
-    "DUMP_ACCOUNT_INBOX_SCRIPT",
-    "DUMP_SELECTED_SCRIPT",
-    "LIST_ACCOUNTS_SCRIPT",
-    "STATE_PATH",
-    "load_scan_state",
-    "main",
-    "save_scan_state",
-    "update_account_watermark",
-]
-
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Mail.app 受信トレイ差分フィッシングスキャン")
@@ -92,6 +99,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=int, default=300, help="アカウント1件あたりの AppleScript タイムアウト秒数（デフォルト: 300秒）")
     parser.add_argument("--batch-size", type=int, default=10, help="Gemini 1リクエストにまとめる最大メール通数（デフォルト: 10）")
     parser.add_argument("--if-mail-running", action="store_true", help="Mail.app が起動している場合のみ実行する（定期実行向け）")
+    parser.add_argument("--quiet", action="store_true", help="情報レベルの出力を抑止し、エラー・警告のみ日時付きで出力する（定期実行向け）")
     parser.add_argument("--no-cache", action="store_true", help="キャッシュを無視して再判定")
     parser.add_argument("--json", action="store_true", help="結果をJSONで出力")
     return parser
@@ -102,13 +110,17 @@ def _collect_messages(
     state: dict[str, Any],
     since_days_iso: str,
     tmp_dir: str,
-) -> list[dict[str, str]]:
-    if args.selected:
-        if not args.json:
-            print("Mail.app で選択中のメールを取得中...", file=sys.stderr, flush=True)
-        return dump_selected_messages(tmp_dir)
+) -> tuple[list[dict[str, str]], set[str]]:
+    """アカウントごとに独立して新着メールを収集する（1アカウント失敗でも後続を継続）。"""
+    verbose = (not args.json) and (not args.quiet)
+    failed_accounts: set[str] = set()
 
-    if not args.json:
+    if args.selected:
+        if verbose:
+            print("Mail.app で選択中のメールを取得中...", file=sys.stderr, flush=True)
+        return dump_selected_messages(tmp_dir), failed_accounts
+
+    if verbose:
         print("Mail.app のアカウント一覧を取得中...", file=sys.stderr, flush=True)
 
     items: list[dict[str, str]] = []
@@ -117,14 +129,13 @@ def _collect_messages(
         if acc_filter and (acc_filter not in acc_name.lower()) and (acc_filter not in acc_addrs.lower()):
             continue
 
-        saved_iso = (
-            ""
-            if args.ignore_state
-            else state.get("accounts", {}).get(acc_name, {}).get("last_received_iso", "")
-        )
+        acc_state = state.get("accounts", {}).get(acc_name, {})
+        saved_iso = "" if args.ignore_state else acc_state.get("last_received_iso", "")
+        saved_ids = [] if args.ignore_state else list(acc_state.get("last_seen_ids", []))
         effective_cutoff = max(saved_iso, since_days_iso) if (saved_iso or since_days_iso) else ""
+        seen_ids = saved_ids if (effective_cutoff and effective_cutoff == saved_iso) else []
 
-        if not args.json:
+        if verbose:
             label = (
                 f"{effective_cutoff} 以降の新着を取得中"
                 if effective_cutoff
@@ -132,12 +143,27 @@ def _collect_messages(
             )
             print(f"  [{acc_name}] {label}...", file=sys.stderr, flush=True)
 
-        acc_items = dump_account_inbox(acc_name, args.limit, effective_cutoff, tmp_dir, args.timeout)
-        items.extend(acc_items)
-        if not args.json:
-            print(f"    -> {len(acc_items)}件取得", file=sys.stderr, flush=True)
+        try:
+            acc_items = dump_account_inbox(
+                acc_name,
+                args.limit,
+                effective_cutoff,
+                tmp_dir,
+                args.timeout,
+                seen_ids_at_cutoff=seen_ids,
+            )
+            items.extend(acc_items)
+            if verbose:
+                print(f"    -> {len(acc_items)}件取得", file=sys.stderr, flush=True)
+        except Exception as exc:
+            failed_accounts.add(acc_name)
+            print(
+                f"{_now_str()} [WARN] [{acc_name}] メール取得失敗（後続アカウントは継続）: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
-    return items
+    return items, failed_accounts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -154,9 +180,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.if_mail_running and not is_mail_app_running():
         return 0
 
+    # 自動スキャンログの無限肥大を防止（直近300行だけ保持）
+    if args.quiet:
+        trim_text_log(AUTO_SCAN_LOG_PATH, max_lines=300)
+
     with acquire_scan_lock() as acquired:
         if not acquired:
-            if not args.json and not args.if_mail_running:
+            if not args.json and not args.if_mail_running and not args.quiet:
                 print("別のスキャンプロセスが実行中のためスキップしました。", file=sys.stderr)
             return 0
         return _run_scan(args)
@@ -165,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
 def _run_scan(args: argparse.Namespace) -> int:
     dry_run = args.dry_run or (not args.apply)
     should_save_state = (not dry_run) or args.save_state
+    verbose = (not args.json) and (not args.quiet)
     cfg = load_config()
     state = load_scan_state()
 
@@ -175,25 +206,26 @@ def _run_scan(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="scan_mail_") as tmp_dir:
         try:
-            items = _collect_messages(args, state, since_days_iso, tmp_dir)
+            items, failed_accounts = _collect_messages(args, state, since_days_iso, tmp_dir)
         except Exception as exc:
-            print(f"エラー: Mail.app からメールを取得できませんでした: {exc}", file=sys.stderr)
-            print(
-                "※ 初回で時間がかかりすぎる場合は `--timeout 600` や `--account gmail` で個別に試すか、\n"
-                "  Mail.app で数通選択して `python3 scan_inbox.py --selected --dry-run` を実行してください。",
-                file=sys.stderr,
-            )
+            print(f"{_now_str()} [ERROR] Mail.app 接続エラー: {exc}", file=sys.stderr)
+            if verbose:
+                print(
+                    "※ 初回で時間がかかりすぎる場合は `--timeout 600` や `--account gmail` で個別に試すか、\n"
+                    "  Mail.app で数通選択して `python3 scan_inbox.py --selected --dry-run` を実行してください。",
+                    file=sys.stderr,
+                )
             return 1
 
         if not items:
-            if not args.json:
+            if verbose:
                 print("\n前回スキャン以降の新着メールはありませんでした。")
-            else:
+            elif args.json:
                 print(json.dumps({"counts": {"JUNK": 0, "SUSPICIOUS": 0, "OK": 0, "ERROR": 0}, "results": []}, ensure_ascii=False))
             return 0
 
         mode_label = "本番適用モード（移動＋前回日時保存）" if not dry_run else "ドライラン（判定のみ・移動なし）"
-        if not args.json:
+        if verbose:
             print(
                 f"\n=== Mail.app 受信トレイスキャン ({mode_label}) : {len(items)}件 "
                 f"（最大{args.batch_size}通/リクエストでバッチ判定） ===\n"
@@ -207,7 +239,7 @@ def _run_scan(args: argparse.Namespace) -> int:
                 valid_items.append(item)
                 raw_bytes_list.append(eml_path.read_bytes())
 
-        progress_cb = None if args.json else (lambda msg: print(msg, file=sys.stderr, flush=True))
+        progress_cb = (lambda msg: print(msg, file=sys.stderr, flush=True)) if verbose else None
         batch_results = analyze_emails_batch(
             raw_bytes_list,
             cfg,
@@ -219,26 +251,43 @@ def _run_scan(args: argparse.Namespace) -> int:
 
     pending_actions: dict[str, list[tuple[str, str]]] = {}
     newest_seen_by_account: dict[str, str] = {}
-    account_had_error: set[str] = set()
+    seen_ids_at_newest: dict[str, list[str]] = {}
+    account_had_error: set[str] = set(failed_accounts)
     counts = {"JUNK": 0, "SUSPICIOUS": 0, "OK": 0, "ERROR": 0}
 
     for item, res in zip(valid_items, batch_results):
         rec_action = "ERROR" if res.get("verdict") == "error" else res.get("recommended_action", "OK")
         counts[rec_action] = counts.get(rec_action, 0) + 1
+        acc = item["account"]
+        recv = item["received_iso"]
+
         if rec_action == "ERROR":
-            account_had_error.add(item["account"])
-        elif item["account"] and item["received_iso"]:
-            if item["received_iso"] > newest_seen_by_account.get(item["account"], ""):
-                newest_seen_by_account[item["account"]] = item["received_iso"]
+            account_had_error.add(acc)
+            if args.quiet:
+                print(
+                    f"{_now_str()} [ERROR] [{acc}] 判定エラー: {res.get('reason', '')}",
+                    file=sys.stderr,
+                )
+        elif acc and recv:
+            cur_max = newest_seen_by_account.get(acc, "")
+            if recv > cur_max:
+                newest_seen_by_account[acc] = recv
+                seen_ids_at_newest[acc] = [item["id"]]
+            elif recv == cur_max:
+                seen_ids_at_newest.setdefault(acc, []).append(item["id"])
 
-        if (not dry_run) and rec_action in ("JUNK", "SUSPICIOUS") and item["account"]:
-            pending_actions.setdefault(item["account"], []).append((item["id"], rec_action))
+        if (not dry_run) and rec_action in ("JUNK", "SUSPICIOUS") and acc:
+            pending_actions.setdefault(acc, []).append((item["id"], rec_action))
 
-    applied_status_map = (
-        apply_actions_batched(pending_actions, search_window=max(args.limit * 2, 50))
-        if pending_actions
-        else {}
-    )
+    applied_status_map: dict[tuple[str, str], str] = {}
+    if pending_actions:
+        try:
+            applied_status_map = apply_actions_batched(
+                pending_actions, search_window=max(args.limit * 2, 50)
+            )
+        except Exception as exc:
+            print(f"{_now_str()} [ERROR] 振り分け適用エラー: {exc}", file=sys.stderr)
+            account_had_error.update(pending_actions.keys())
 
     results: list[dict[str, Any]] = []
     for idx, (item, res) in enumerate(zip(valid_items, batch_results), 1):
@@ -264,7 +313,7 @@ def _run_scan(args: argparse.Namespace) -> int:
         }
         results.append(entry)
 
-        if not args.json:
+        if verbose:
             badge = {
                 "JUNK": "[迷惑メール]",
                 "SUSPICIOUS": "[要確認]    ",
@@ -288,14 +337,17 @@ def _run_scan(args: argparse.Namespace) -> int:
         for acc_name, newest_iso in newest_seen_by_account.items():
             if acc_name in account_had_error:
                 continue
-            if update_account_watermark(state, acc_name, newest_iso):
+            if update_account_watermark(
+                state, acc_name, newest_iso, seen_ids_at_newest.get(acc_name)
+            ):
                 updated_accounts.append((acc_name, newest_iso))
         if updated_accounts:
             save_scan_state(state)
 
     if (not dry_run) and cfg.get("notify_on_junk", True):
         moved_junk = [
-            e for e in results
+            e
+            for e in results
             if e["recommended_action"] == "JUNK"
             and e["applied_status"] in ("MOVED_TO_JUNK", "MARKED_JUNK_ONLY")
         ]
@@ -316,7 +368,7 @@ def _run_scan(args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
-    else:
+    elif verbose:
         print(
             f"\n集計: 迷惑メール判定={counts['JUNK']}件 / 要確認={counts['SUSPICIOUS']}件 / "
             f"安全={counts['OK']}件 / エラー={counts['ERROR']}件"

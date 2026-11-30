@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -12,9 +13,18 @@ from typing import Any, Iterator
 from .config import CACHE_DB_PATH, HISTORY_LOG_PATH
 
 
+def _chmod_safe(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def init_cache_db(db_path: Path = CACHE_DB_PATH) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_safe(db_path.parent, 0o700)
     conn = sqlite3.connect(str(db_path), timeout=15.0)
+    _chmod_safe(db_path, 0o600)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=15000;")
@@ -25,6 +35,8 @@ def init_cache_db(db_path: Path = CACHE_DB_PATH) -> sqlite3.Connection:
             created_at INTEGER NOT NULL,
             result_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_verdicts_created_at
+        ON verdicts (created_at);
         CREATE TABLE IF NOT EXISTS sender_events (
             from_addr TEXT NOT NULL,
             cache_key TEXT NOT NULL,
@@ -42,14 +54,38 @@ def init_cache_db(db_path: Path = CACHE_DB_PATH) -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_content_events_hash_ts
         ON content_events (content_hash, event_ts);
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         """
     )
     return conn
 
 
+def _maybe_prune_old_records(conn: sqlite3.Connection, now_ts: int) -> None:
+    """期限切れレコードの削除と WAL チェックポイントを1日1回だけ実行する。"""
+    row = conn.execute("SELECT value FROM meta WHERE key = 'last_prune_ts'").fetchone()
+    last_prune = int(row[0]) if row and str(row[0]).isdigit() else 0
+    if now_ts - last_prune < 86400:
+        return
+    cutoff = now_ts - 30 * 86400
+    conn.execute("DELETE FROM verdicts WHERE created_at < ?", (cutoff,))
+    conn.execute("DELETE FROM sender_events WHERE event_ts < ?", (cutoff,))
+    conn.execute("DELETE FROM content_events WHERE event_ts < ?", (cutoff,))
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_prune_ts', ?)",
+        (str(now_ts),),
+    )
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except Exception:
+        pass
+
+
 @contextmanager
 def open_db_session(db_path: Path = CACHE_DB_PATH) -> Iterator[sqlite3.Connection | None]:
-    """バッチ全体で1つの SQLite 接続を使い回し、終了時に一括掃除・コミットする。"""
+    """バッチ全体で1つの SQLite 接続を使い回し、終了時にコミットする（掃除は1日1回のみ）。"""
     conn: sqlite3.Connection | None = None
     try:
         conn = init_cache_db(db_path)
@@ -58,10 +94,7 @@ def open_db_session(db_path: Path = CACHE_DB_PATH) -> Iterator[sqlite3.Connectio
     try:
         yield conn
         if conn is not None:
-            cutoff = int(time.time()) - 30 * 86400
-            conn.execute("DELETE FROM verdicts WHERE created_at < ?", (cutoff,))
-            conn.execute("DELETE FROM sender_events WHERE event_ts < ?", (cutoff,))
-            conn.execute("DELETE FROM content_events WHERE event_ts < ?", (cutoff,))
+            _maybe_prune_old_records(conn, int(time.time()))
             conn.commit()
     except Exception:
         if conn is not None:
@@ -211,17 +244,37 @@ def put_cached_result(
         pass
 
 
+def trim_text_log(log_path: Path, max_lines: int = 300) -> None:
+    """テキストログが上限行数を超えた場合、直近 max_lines 行だけ残してトリムする。"""
+    if max_lines <= 0 or not log_path.exists():
+        return
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(lines) > max_lines:
+            log_path.write_text("\n".join(lines[-max_lines:]) + "\n", encoding="utf-8")
+        _chmod_safe(log_path, 0o600)
+    except Exception:
+        pass
+
+
 def append_history_batch(
-    entries: list[dict[str, Any]], log_path: Path = HISTORY_LOG_PATH
+    entries: list[dict[str, Any]],
+    log_path: Path = HISTORY_LOG_PATH,
+    *,
+    max_entries: int = 1000,
 ) -> None:
-    """判定履歴を1回のファイルオープンでまとめて追記する。"""
+    """判定履歴を1回のファイルオープンでまとめて追記し、上限件数を超えた古い行を自動トリムする。"""
     if not entries:
         return
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        _chmod_safe(log_path.parent, 0o700)
         now_ts = int(time.time())
         with log_path.open("a", encoding="utf-8") as f:
             for entry in entries:
                 f.write(json.dumps({"ts": now_ts, **entry}, ensure_ascii=False) + "\n")
+        _chmod_safe(log_path, 0o600)
+        if max_entries > 0:
+            trim_text_log(log_path, max_lines=max_entries)
     except Exception:
         pass

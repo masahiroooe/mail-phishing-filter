@@ -136,10 +136,10 @@ on processMessages(msgList)
 		end try
 	end if
 
-	-- 4) POP参照失効が発生した場合、数秒後に差分スキャンを非同期実行して確実に救済する
+	-- 4) POP参照失効が発生した場合、標準入出力を閉じて非同期に差分スキャンを救済実行する
 	if hadPopRace then
 		try
-			set rescueCmd to "(sleep 3; " & quoted form of pyBin & " " & quoted form of scanInboxScriptPath & " --apply --if-mail-running --limit 15) >/dev/null 2>&1 &"
+			set rescueCmd to "(sleep 3; " & quoted form of pyBin & " " & quoted form of scanInboxScriptPath & " --apply --if-mail-running --quiet --limit 15) </dev/null >/dev/null 2>&1 &"
 			do shell script rescueCmd
 		on error errMsg number errNum
 			my logError("POP rescue error (" & errNum & "): " & errMsg)
@@ -209,6 +209,9 @@ end splitByPipe
 on logError(msgText)
 	try
 		set logDir to (POSIX path of (path to home folder)) & ".config/mail-phishing-filter"
-		do shell script "/bin/mkdir -p " & quoted form of logDir & " && echo " & quoted form of ((do shell script "/bin/date '+%Y-%m-%d %H:%M:%S'") & " [AppleScript] " & msgText) & " >> " & quoted form of (logDir & "/applescript_error.log")
+		set logFile to logDir & "/applescript_error.log"
+		set logLine to (do shell script "/bin/date '+%Y-%m-%d %H:%M:%S'") & " [AppleScript] " & msgText
+		-- 本人限定権限(700/600)でエラーのみ記録し、直近200行だけ保持して無限肥大を防止
+		do shell script "/bin/mkdir -p -m 700 " & quoted form of logDir & " && echo " & quoted form of logLine & " >> " & quoted form of logFile & " && /usr/bin/tail -n 200 " & quoted form of logFile & " > " & quoted form of (logFile & ".tmp") & " && /bin/mv -f " & quoted form of (logFile & ".tmp") & " " & quoted form of logFile & " && /bin/chmod 600 " & quoted form of logFile
 	end try
 end logError

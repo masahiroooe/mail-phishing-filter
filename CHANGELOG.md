@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-01
+
+### Security / Privacy
+- **データ・ログ保存先のアクセス権を本人限定（`700` / `600`）に固定**: `~/.config/mail-phishing-filter/` を `700`、各ログ・SQLite DB・設定・状態ファイルを `600` で作成・維持。
+- **ログからの個人情報・機密情報排除**: 判定履歴・キャッシュから不要な `to`（宛先メールアドレス）を削除し、エラー文中の API キー文字列を `<REDACTED>` で自動マスク。
+
+### Changed / Fixed
+- **ログをエラー・警告のみ＆直近上限付きに最適化**:
+  - `launchd` 自動実行に `--quiet` を導入し、情報レベルの出力を廃止（エラー・警告のみ日時付き記録＋直近300行で自動トリム）。
+  - `history.jsonl` は既定 `log_level="warn"`（`JUNK` / `SUSPICIOUS` / `ERROR` のみ保持）かつ最大1,000件で自動トリム。
+  - `applescript_error.log` も直近200行で自動トリム。
+- **同一秒メールの繰り返しダンプを解消**: `scan_state.json` に最新秒の既処理メッセージID（`last_seen_ids`）を保存し、新着0件時は `.eml` ダンプもログ出力も行わないよう改善。
+- **アカウント単位のエラー分離**: 1アカウントの一時エラー（スリープ復帰直後の `-1743` 等）で後続アカウントが中断しないよう分離。
+- **POP 救済の非同期起動安定化**: `mail_rule.applescript` のバックグラウンドコマンドに `</dev/null` を追加し、Mail.app ルールのブロックを防止。
+- **SQLite 長期運用最適化**: `verdicts(created_at)` インデックスを追加し、期限切れ掃除と `PRAGMA wal_checkpoint(TRUNCATE)` を1日1回に間引き。
+
 ## [1.0.1] - 2026-11-28
 
 ### Fixed

@@ -72,6 +72,9 @@ PY
       exit 1
     fi
     mkdir -p "$HOME/Library/LaunchAgents" "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    touch "$CONFIG_DIR/auto_scan.log"
+    chmod 600 "$CONFIG_DIR/auto_scan.log"
     py_bin="/usr/bin/python3"
     if [[ -x "$PROJECT_DIR/.venv/bin/python3" ]]; then
       py_bin="$PROJECT_DIR/.venv/bin/python3"
@@ -89,6 +92,7 @@ PY
     <string>$PROJECT_DIR/scan_inbox.py</string>
     <string>--apply</string>
     <string>--if-mail-running</string>
+    <string>--quiet</string>
     <string>--limit</string>
     <string>30</string>
   </array>

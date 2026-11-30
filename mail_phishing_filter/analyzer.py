@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
+
+_RE_SECRET_TOKEN = re.compile(
+    r"(AIza[0-9A-Za-z_\-]{20,}|(?:api[_-]?key|x-goog-api-key|key)\s*[:=]\s*[^\s&\"']+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_error_text(text: str) -> str:
+    """ログ出力前に万一のAPIキー・トークン文字列をマスクする。"""
+    return _RE_SECRET_TOKEN.sub("<REDACTED>", str(text or ""))
 
 from .config import CACHE_DB_PATH, DEFAULT_CONFIG, get_api_key, load_config
 from .email_parser import parse_raw_email
@@ -79,7 +90,6 @@ def _build_result_record(
         "dry_run": is_dry,
         "from": parsed["from_addr"],
         "subject": parsed["subject"],
-        "to": parsed["to"],
         "auth": {
             "spf": parsed["auth"]["spf"],
             "dkim": parsed["auth"]["dkim"],
@@ -113,7 +123,6 @@ def _build_local_rule_record(
         "dry_run": is_dry,
         "from": parsed["from_addr"],
         "subject": parsed["subject"],
-        "to": parsed["to"],
     }
 
 
@@ -127,12 +136,11 @@ def _build_error_record(
         "confidence": 0.0,
         "impersonated_brand": "",
         "signals": [signal],
-        "reason": reason,
+        "reason": sanitize_error_text(reason),
         "cached": False,
         "dry_run": dry_run,
         "from": parsed["from_addr"],
         "subject": parsed["subject"],
-        "to": parsed["to"],
     }
 
 
@@ -414,7 +422,20 @@ def analyze_emails_batch(
                 put_cached_result(conn, ckey, rec)
 
     if write_log and history_buffer:
-        append_history_batch(history_buffer)
+        log_level = str(cfg.get("log_level", "warn")).lower()
+        max_entries = int(cfg.get("history_max_entries", 1000))
+        if log_level == "all":
+            to_write = history_buffer
+        else:
+            # 既定("warn"): 情報レベルの OK は保存せず、JUNK / SUSPICIOUS / ERROR のみ調査用に保持
+            to_write = [
+                rec
+                for rec in history_buffer
+                if rec.get("verdict") == "error"
+                or rec.get("recommended_action") in ("JUNK", "SUSPICIOUS")
+            ]
+        if to_write:
+            append_history_batch(to_write, max_entries=max_entries)
 
     return [r for r in results if r is not None]
 

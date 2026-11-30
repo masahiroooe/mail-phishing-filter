@@ -79,6 +79,8 @@ python3 scan_inbox.py --apply
   - `junk_confidence_threshold`: 迷惑メール移動のしきい値（デフォルト `0.85`）
   - `action_on_suspicious`: グレー判定時の動作（`"highlight"` / `"junk"` / `"none"`）
   - `notify_on_junk`: 迷惑メール移動時に macOS 通知を表示（デフォルト `true`）
+  - `log_level`: 履歴ログ水準（デフォルト `"warn"`＝迷惑メール・要確認・エラーのみ保存、`"all"` で安全メールも記録）
+  - `history_max_entries`: `history.jsonl` の最大保持件数（デフォルト `1000` 件で古い履歴を自動削除）
   - `batch_size`: 1リクエストにまとめる最大通数（デフォルト `10`）
   - `flood_window_seconds` / `flood_threshold`: 同一送信元の大量送信しきい値（デフォルト `600` 秒 / `8` 通）
   - `content_flood_window_seconds` / `content_flood_threshold`: 異アドレス同一内容のしきい値（デフォルト `3600` 秒 / `3` 通）
