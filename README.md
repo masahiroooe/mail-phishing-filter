@@ -118,9 +118,10 @@ python3 scan_inbox.py --apply
 | **3. SQL インジェクション** | `storage.py` の全 SQLite クエリでパラメータバインド（`?` プレースホルダ）を使用。 |
 | **4. SSRF・意図しない外部アクセス** | メール本文中のリンク先 URL には一切自動アクセスしない。通信先は固定の Gemini API エンドポイント（`generativelanguage.googleapis.com`）のみ。 |
 | **5. プロンプトインジェクション** | Gemini API のツール呼び出し（Function Calling / Code Execution）を無効化しているため、プロンプトインジェクションからコード実行へ発展する経路なし。Structured Output JSON スキーマで出力形式を拘束し、異常応答はフェイルセーフ（受信トレイ維持）。 |
-| **6. 一時ファイル・認証情報の保護** | API キーは macOS キーチェーン（または権限分離ファイル）へ保管しコード・リポジトリに含めない。Mail.app ルールの一時 `.eml` はユーザー専用プライベート一時ディレクトリ（`path to temporary items from user domain`）へ書き出し、処理後即削除。 |
-| **7. 巨大メール／巨大 HTML による DoS** | HTML・プレーンテキストの解析対象に上限（各 200KB）を設け、巨大メールでも高速・省メモリで完了するよう制御（2MB HTML テスト済み）。 |
-| **8. プライバシー・公開情報管理** | Gemini Interactions API は `store=False` で呼び出し。ログ・キャッシュ・設定は `~/.config/mail-phishing-filter/` へ分離し、`.gitignore` で機密ファイル誤コミットを防止。 |
+| **6. 一時ファイル・認証情報の保護** | API キーは macOS キーチェーンへ対話入力（`security -w` で `ps` 引数露出を防止）。保存ディレクトリは `700`、全ログ・DB・設定ファイルは `600` に制限し、履歴から `to` 除外・APIキー `<REDACTED>` マスクを実施。一時ファイルはユーザー専用プライベート領域に作成し即削除。 |
+| **7. 認証偽装・キャッシュ汚染・巻き込み DoS 対策** | 認証ヘッダーは自前受信サーバー付与の最上位のみ採用し、ホワイトリストは DMARC pass または From 整合 DKIM pass を必須化。`cache_key` は `Message-ID + From + Subject + Body` 複合ハッシュ化。フラッド集計は認証済み／未認証バケットを分離し、最上位 `Received` 時刻を優先（未来日時クランプ）。 |
+| **8. 巨大メール DoS・端末／設定インジェクション対策** | HTML・本文解析を各 200KB に上限キャップ。件名・本文から ANSI 制御文字（`ESC` 等）を除去。`setup.sh` は AppleScript パス厳密エスケープおよび `plistlib` による安全な plist 生成を使用。 |
+| **9. プライバシー・公開情報管理** | Gemini Interactions API は `store=False` で呼び出し。ログはエラー・警告のみ直近上限付きで保持し、`.gitignore` で機密ファイル誤コミットを防止。 |
 
 ### 本ツールの前提と残存リスク（スコープ外）
 - **Mail.app / OS 自体の脆弱性**: メール受信・表示を担う macOS 標準「メール」アプリ自体のゼロデイ脆弱性は本ツールの防御範囲外です（OS アップデートで対策してください）。

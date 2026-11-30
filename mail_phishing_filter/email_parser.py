@@ -27,8 +27,12 @@ _RE_WS = re.compile(r"\s+")
 _RE_HSPACE = re.compile(r"[ \t]+")
 _RE_DKIM_D = re.compile(r"\bd=([a-zA-Z0-9.\-]+)")
 _RE_HEADER_D = re.compile(r"header\.d=([a-z0-9.\-]+)")
+_RE_DKIM_PASS_BLOCK = re.compile(r"\bdkim\s*=\s*pass\b[^;]*?header\.d=([a-z0-9.\-]+)")
 _RE_IMG_TAG = re.compile(r"<img\b", re.IGNORECASE)
 _RE_SUBSTANTIAL_STRIP = re.compile(r"<(?:url|email|n)>|\W+")
+# ESC (\x1b) を含む制御文字（ターミナルエスケープ注入対策、タブ・改行は別途処理）
+_RE_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_RE_HEADER_LINEBREAKS = re.compile(r"[\r\n]+")
 
 
 class _HTMLContentExtractor(HTMLParser):
@@ -117,13 +121,20 @@ def compute_content_fingerprint(subject: str, body_text: str, min_chars: int = 3
     return hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()
 
 
+def strip_control_chars(text: str) -> str:
+    """ANSI エスケープシーケンス(ESC)を含む不要な制御文字を除去する。"""
+    return _RE_CONTROL_CHARS.sub("", text)
+
+
 def _safe_decode_header(value: str | None) -> str:
     if not value:
         return ""
     try:
-        return str(email.header.make_header(email.header.decode_header(value)))
+        decoded = str(email.header.make_header(email.header.decode_header(value)))
     except Exception:
-        return str(value)
+        decoded = str(value)
+    decoded = _RE_HEADER_LINEBREAKS.sub(" ", decoded)
+    return strip_control_chars(decoded).strip()
 
 
 def _extract_domain(addr: str) -> str:
@@ -164,8 +175,38 @@ def _parse_auth_results(auth_headers: list[str]) -> dict[str, Any]:
         "dkim": _find_status("dkim"),
         "dmarc": _find_status("dmarc"),
         "dkim_domains": sorted(set(_RE_HEADER_D.findall(lower))),
+        "dkim_pass_domains": sorted(set(_RE_DKIM_PASS_BLOCK.findall(lower))),
         "raw": joined[:600],
     }
+
+
+def _extract_trusted_timestamp(msg: email.message.Message, date_header: str) -> int:
+    """攻撃者が改ざん不能な最上位 Received 時刻を優先採用し、未来日時をクランプする。"""
+    now_ts = int(time.time())
+    max_allowed_ts = now_ts + 300  # 5分超の未来日時は偽装とみなしクランプ
+
+    # 1) 最上位の Received ヘッダー末尾 (; <RFC2822 date>) を優先
+    received_all = msg.get_all("Received", [])
+    if received_all:
+        top_received = str(received_all[0])
+        if ";" in top_received:
+            date_part = top_received.rsplit(";", 1)[1].strip()
+            try:
+                dt = email.utils.parsedate_to_datetime(date_part)
+                if dt is not None:
+                    return min(int(dt.timestamp()), max_allowed_ts)
+            except Exception:
+                pass
+
+    # 2) フォールバック: Date ヘッダー（未来時刻は現在時刻へクランプ）
+    try:
+        dt = email.utils.parsedate_to_datetime(date_header) if date_header else None
+        if dt is not None:
+            return min(int(dt.timestamp()), max_allowed_ts)
+    except Exception:
+        pass
+
+    return now_ts
 
 
 def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -190,17 +231,14 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
     date_header = _safe_decode_header(msg.get("Date", ""))
     message_id = (msg.get("Message-ID") or "").strip()
 
-    try:
-        dt = email.utils.parsedate_to_datetime(date_header) if date_header else None
-        date_ts = int(dt.timestamp()) if dt is not None else int(time.time())
-    except Exception:
-        date_ts = int(time.time())
+    date_ts = _extract_trusted_timestamp(msg, date_header)
 
-    auth_headers = [
-        f"{h_name}: {str(val).strip()}"
-        for h_name in ("Authentication-Results", "ARC-Authentication-Results", "Received-SPF")
-        for val in msg.get_all(h_name, [])
-    ]
+    # 偽ヘッダー注入対策：各認証ヘッダーは自前受信サーバーが付与する最上位（1件目）のみ採用
+    auth_headers = []
+    for h_name in ("Authentication-Results", "ARC-Authentication-Results", "Received-SPF"):
+        vals = msg.get_all(h_name, [])
+        if vals:
+            auth_headers.append(f"{h_name}: {strip_control_chars(str(vals[0])).strip()}")
     auth_summary = _parse_auth_results(auth_headers)
 
     dkim_sig_domains: set[str] = set(auth_summary["dkim_domains"])
@@ -241,7 +279,8 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
         html_text = extractor.get_text()
         links.extend(extractor.links)
 
-    plain_text = "\n".join(plain_parts)[:MAX_PLAIN_PARSE_CHARS].strip()
+    plain_text = strip_control_chars("\n".join(plain_parts)[:MAX_PLAIN_PARSE_CHARS]).strip()
+    html_text = strip_control_chars(html_text)
     body_text = plain_text if len(plain_text) >= 40 else (html_text or plain_text)
 
     seen_hrefs = {item["href"] for item in links}
@@ -296,11 +335,9 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
     if any(l["is_punycode"] for l in enriched_links):
         heuristic_notes.append("リンクに国際化ドメイン(Punycode: xn--)が含まれています")
 
-    if message_id:
-        cache_key = hashlib.sha256(message_id.encode("utf-8", errors="ignore")).hexdigest()
-    else:
-        sig = f"{from_addr}|{subject}|{date_header}|{body_text[:500]}"
-        cache_key = hashlib.sha256(sig.encode("utf-8", errors="ignore")).hexdigest()
+    # キャッシュ汚染対策：Message-ID単体ではなく From/Subject/Body先頭を含めた複合ハッシュにする
+    cache_sig = f"{message_id}|{from_addr}|{subject}|{body_text[:1000]}"
+    cache_key = hashlib.sha256(cache_sig.encode("utf-8", errors="ignore")).hexdigest()
 
     min_content_chars = int(cfg.get("content_flood_min_chars", 30))
     content_hash = compute_content_fingerprint(subject, body_text, min_chars=min_content_chars)

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-01
+
+### Security
+- **API キー登録時のプロセス引数露出を解消**: `setup.sh set-key` で平文キーを引数へ渡さず、`security add-generic-password -w` の対話プロンプト入力へ変更。
+- **ホワイトリスト認証アライメント厳格化＋偽ヘッダー対策**: `Authentication-Results` 等は最上位（自前MX付与）1件のみ採用し、`dmarc=pass` または `From` と整合する `dkim=pass` のみホワイトリスト許可。
+- **キャッシュ汚染対策**: `cache_key` を `Message-ID + From + Subject + Body` の複合 SHA-256 ハッシュへ強化し、攻撃者による `Message-ID` 再利用汚染を防止。
+- **正規送信者巻き込み DoS 対策**: フラッド集計バケットを認証済み（`auth:`）／未認証（`unauth:`）に分離し、偽装連投による正規送信者の誤ブロックを防止。さらに最上位 `Received` 時刻を優先採用＋未来日時クランプで `Date` 偽装によるウィンドウ回避を防止。
+- **ANSI 制御文字注入・パス特殊文字インジェクション対策**: メールヘッダー・本文および `stats` / `logs` 表示から制御文字（`ESC` 等）を除去。`setup.sh` に AppleScript 文字列エスケープ、プライベート（`700`）一時ディレクトリ化、`plistlib` による安全な plist 生成を導入。
+- 上記の攻撃ベクトルを検証するセキュリティ防御テスト6件を追加（計29件）。
+
 ## [1.0.2] - 2026-12-01
 
 ### Security / Privacy

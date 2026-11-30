@@ -21,6 +21,30 @@ def prepare_whitelist(cfg: dict[str, Any]) -> tuple[set[str], set[str], bool]:
     return wl_addrs, wl_domains, require_auth
 
 
+def _is_domain_aligned(candidate: str, from_domain: str) -> bool:
+    """DKIM署名ドメイン等が From ドメインと一致または親子サブドメイン関係にあるか判定する。"""
+    c = candidate.strip().lower().lstrip(".")
+    f = from_domain.strip().lower().lstrip(".")
+    if not c or not f:
+        return False
+    return c == f or f.endswith("." + c) or c.endswith("." + f)
+
+
+def has_aligned_auth(parsed: dict[str, Any]) -> bool:
+    """送信元ドメインと整合する認証（DMARC pass、または From 整合 DKIM pass）を通過しているか判定する。"""
+    auth = parsed.get("auth", {})
+    if auth.get("spf") == "fail" or auth.get("dmarc") == "fail":
+        return False
+    if auth.get("dmarc") == "pass":
+        return True
+    if auth.get("dkim") == "pass":
+        from_domain = parsed.get("from_domain", "")
+        pass_domains = auth.get("dkim_pass_domains") or []
+        if any(_is_domain_aligned(d, from_domain) for d in pass_domains):
+            return True
+    return False
+
+
 def matches_whitelist(
     parsed: dict[str, Any], wl_addrs: set[str], wl_domains: set[str], require_auth: bool
 ) -> bool:
@@ -36,10 +60,7 @@ def matches_whitelist(
         return False
 
     if require_auth:
-        auth = parsed["auth"]
-        if auth["spf"] == "fail" or auth["dmarc"] == "fail":
-            return False
-        return auth["spf"] == "pass" or auth["dkim"] == "pass" or auth["dmarc"] == "pass"
+        return has_aligned_auth(parsed)
 
     return True
 

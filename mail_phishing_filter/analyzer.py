@@ -26,7 +26,12 @@ from .gemini_client import (
     build_batch_analysis_prompt,
     call_gemini_with_retry,
 )
-from .local_rules import detect_obvious_nonsense, matches_whitelist, prepare_whitelist
+from .local_rules import (
+    detect_obvious_nonsense,
+    has_aligned_auth,
+    matches_whitelist,
+    prepare_whitelist,
+)
 from .storage import (
     append_history_batch,
     count_content_burst,
@@ -206,6 +211,11 @@ def analyze_emails_batch(
     whitelisted_flags = [
         matches_whitelist(p, wl_addrs, wl_domains, wl_require_auth) for p in parsed_items
     ]
+    # 偽装連投で正規送信者を巻き込まないよう、認証通過メールと未認証/偽装メールでフラッドバケットを分離
+    sender_bucket_keys = [
+        f"{'auth' if has_aligned_auth(p) else 'unauth'}:{p['from_addr']}" if p["from_addr"] else ""
+        for p in parsed_items
+    ]
 
     results: list[dict[str, Any] | None] = [None] * len(raw_bytes_list)
     pending: list[tuple[int, dict[str, Any]]] = []
@@ -217,9 +227,9 @@ def analyze_emails_batch(
             record_sender_events(
                 conn,
                 [
-                    (p["from_addr"], p["cache_key"], p["date_ts"])
-                    for p, is_wl in zip(parsed_items, whitelisted_flags)
-                    if not is_wl and p["from_addr"]
+                    (bkey, p["cache_key"], p["date_ts"])
+                    for p, is_wl, bkey in zip(parsed_items, whitelisted_flags, sender_bucket_keys)
+                    if not is_wl and bkey
                 ],
             )
             record_content_events(
@@ -231,7 +241,9 @@ def analyze_emails_batch(
                 ],
             )
 
-        for idx, (parsed, is_wl) in enumerate(zip(parsed_items, whitelisted_flags)):
+        for idx, (parsed, is_wl, bkey) in enumerate(
+            zip(parsed_items, whitelisted_flags, sender_bucket_keys)
+        ):
             if is_wl:
                 results[idx] = _build_local_rule_record(
                     parsed,
@@ -245,9 +257,9 @@ def analyze_emails_batch(
                 )
                 continue
 
-            if flood_enabled and parsed["from_addr"]:
+            if flood_enabled and bkey:
                 burst_count = count_sender_burst(
-                    conn, parsed["from_addr"], parsed["date_ts"], flood_window
+                    conn, bkey, parsed["date_ts"], flood_window
                 )
                 if burst_count >= flood_threshold:
                     win_label = _format_window_label(flood_window)

@@ -28,29 +28,31 @@ EOF
 cmd="${1:-}"
 case "$cmd" in
   set-key)
-    echo -n "Gemini API キーを入力してください（画面には表示されません）: "
-    read -rs api_key
-    echo ""
-    if [[ -z "$api_key" ]]; then
-      echo "エラー: APIキーが空です。" >&2
-      exit 1
-    fi
-    /usr/bin/security add-generic-password -U -a "$USER" -s "$KEYCHAIN_SERVICE" -w "$api_key"
+    echo "Gemini API キーを macOS キーチェーンに保存します。"
+    echo "※プロセス一覧(ps)へ露出させないため、この後に表示されるキーチェーンのプロンプトへ直接入力してください。"
+    /usr/bin/security add-generic-password -U -a "$USER" -s "$KEYCHAIN_SERVICE" -w
     echo "完了: Gemini APIキーを macOS キーチェーン ($KEYCHAIN_SERVICE) に保存しました。"
     ;;
 
   install)
     mkdir -p "$MAIL_SCRIPTS_DIR"
-    tmp_as="$(mktemp /tmp/mail_rule_XXXXXX.applescript)"
-    trap 'rm -f "$tmp_as"' EXIT
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/mail_filter_install_XXXXXX")"
+    chmod 700 "$tmp_dir"
+    trap 'rm -rf "$tmp_dir"' EXIT
+    tmp_as="$tmp_dir/mail_rule.applescript"
     /usr/bin/python3 - "$PROJECT_DIR/mail_rule.applescript" "$tmp_as" "$PROJECT_DIR" <<'PY'
 import sys
 from pathlib import Path
+
 src, dst, proj = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-dst.write_text(src.read_text(encoding="utf-8").replace("__PROJECT_DIR__", proj), encoding="utf-8")
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in proj):
+    raise SystemExit("エラー: 配置パスに制御文字が含まれているためインストールを中止しました。")
+# AppleScript 文字列リテラル用に \ と " を厳密エスケープ
+escaped_proj = proj.replace("\\", "\\\\").replace('"', '\\"')
+dst.write_text(src.read_text(encoding="utf-8").replace("__PROJECT_DIR__", escaped_proj), encoding="utf-8")
 PY
     /usr/bin/osacompile -o "$SCPT_TARGET" "$tmp_as"
-    rm -f "$tmp_as"
+    rm -rf "$tmp_dir"
     trap - EXIT
     /usr/bin/python3 "$PROJECT_DIR/phishing_analyzer.py" --init-config >/dev/null
     echo "完了: Mail.app ルール用スクリプトを配置しました:"
@@ -79,34 +81,31 @@ PY
     if [[ -x "$PROJECT_DIR/.venv/bin/python3" ]]; then
       py_bin="$PROJECT_DIR/.venv/bin/python3"
     fi
-    cat > "$LAUNCH_AGENT_PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>$LAUNCH_AGENT_LABEL</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$py_bin</string>
-    <string>$PROJECT_DIR/scan_inbox.py</string>
-    <string>--apply</string>
-    <string>--if-mail-running</string>
-    <string>--quiet</string>
-    <string>--limit</string>
-    <string>30</string>
-  </array>
-  <key>StartInterval</key>
-  <integer>$interval</integer>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>$CONFIG_DIR/auto_scan.log</string>
-  <key>StandardErrorPath</key>
-  <string>$CONFIG_DIR/auto_scan.log</string>
-</dict>
-</plist>
-EOF
+    /usr/bin/python3 - "$LAUNCH_AGENT_PLIST" "$LAUNCH_AGENT_LABEL" "$py_bin" "$PROJECT_DIR/scan_inbox.py" "$interval" "$CONFIG_DIR/auto_scan.log" <<'PY'
+import os, plistlib, sys
+from pathlib import Path
+
+plist_path, label, py_bin, scan_script, interval_s, log_path = sys.argv[1:7]
+payload = {
+    "Label": label,
+    "ProgramArguments": [
+        py_bin,
+        scan_script,
+        "--apply",
+        "--if-mail-running",
+        "--quiet",
+        "--limit",
+        "30",
+    ],
+    "StartInterval": int(interval_s),
+    "RunAtLoad": True,
+    "StandardOutPath": log_path,
+    "StandardErrorPath": log_path,
+}
+with Path(plist_path).open("wb") as f:
+    plistlib.dump(payload, f)
+os.chmod(plist_path, 0o600)
+PY
     uid="$(id -u)"
     /bin/launchctl bootout "gui/$uid/$LAUNCH_AGENT_LABEL" >/dev/null 2>&1 || true
     /bin/launchctl bootstrap "gui/$uid" "$LAUNCH_AGENT_PLIST"
@@ -153,9 +152,13 @@ PY
       exit 0
     fi
     /usr/bin/python3 - "$HISTORY_FILE" "$CONFIG_DIR/applescript_error.log" "$days" <<'PY'
-import datetime, json, sys
+import datetime, json, re, sys
 from collections import Counter
 from pathlib import Path
+
+_RE_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+def safe_s(v):
+    return _RE_CTRL.sub("", str(v or ""))
 
 hist_path = Path(sys.argv[1])
 err_path = Path(sys.argv[2])
@@ -179,9 +182,9 @@ for line in hist_path.read_text(encoding="utf-8").splitlines():
         recent_flagged.append((
             datetime.datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
             act,
-            d.get("from", ""),
-            d.get("subject", "")[:34],
-            d.get("reason", "")[:50],
+            safe_s(d.get("from", "")),
+            safe_s(d.get("subject", ""))[:34],
+            safe_s(d.get("reason", ""))[:50],
         ))
 
 print(f"=== 直近 {days} 日間の稼働実績 ===")
@@ -213,8 +216,12 @@ PY
       exit 0
     fi
     /usr/bin/python3 - "$HISTORY_FILE" "$count" <<'PY'
-import datetime, json, sys
+import datetime, json, re, sys
 from pathlib import Path
+
+_RE_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+def safe_s(v):
+    return _RE_CTRL.sub("", str(v or ""))
 
 lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 n = int(sys.argv[2])
@@ -224,11 +231,11 @@ for line in lines[-n:]:
     except Exception:
         continue
     ts = datetime.datetime.fromtimestamp(d.get("ts", 0)).strftime("%m/%d %H:%M")
-    act = d.get("recommended_action", d.get("action", "?"))
-    conf = d.get("confidence", 0.0)
-    brand = f" [{d['impersonated_brand']}]" if d.get("impersonated_brand") else ""
-    print(f"{ts} | {act:10s} ({conf:.2f}){brand} | From: {d.get('from','')} | {d.get('subject','')[:35]}")
-    print(f"       理由: {d.get('reason','')}")
+    act = safe_s(d.get("recommended_action", d.get("action", "?")))
+    conf = float(d.get("confidence", 0.0))
+    brand = f" [{safe_s(d['impersonated_brand'])}]" if d.get("impersonated_brand") else ""
+    print(f"{ts} | {act:10s} ({conf:.2f}){brand} | From: {safe_s(d.get('from',''))} | {safe_s(d.get('subject',''))[:35]}")
+    print(f"       理由: {safe_s(d.get('reason',''))}")
 PY
     ;;
 

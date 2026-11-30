@@ -784,6 +784,187 @@ class TestPhishingAnalyzer(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
 
+    def test_whitelist_blocks_unaligned_auth_and_forged_lower_auth_header(self) -> None:
+        cfg = dict(pa.DEFAULT_CONFIG)
+        cfg["whitelist_domains"] = ["github.com"]
+        cfg["whitelist_require_auth"] = True
+
+        # 攻撃1: 他社ドメイン(attacker.example)で SPF/DKIM pass させ From だけ github.com を偽装
+        unaligned_eml = (
+            "From: GitHub <security@github.com>\n"
+            "To: user@example.com\n"
+            "Subject: Urgent\n"
+            "Authentication-Results: mx.example.com; spf=pass smtp.mailfrom=attacker.example; "
+            "dkim=pass header.d=attacker.example; dmarc=none\n"
+            "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\nFake alert\n"
+        ).encode("utf-8")
+        self.assertFalse(pa.is_whitelisted(pa.parse_raw_email(unaligned_eml, cfg), cfg))
+
+        # 攻撃2: 最上位(自前MX)は fail/none なのに、攻撃者が下流へ偽の Authentication-Results: dmarc=pass を注入
+        forged_lower_eml = (
+            "From: GitHub <security@github.com>\n"
+            "To: user@example.com\n"
+            "Subject: Urgent\n"
+            "Authentication-Results: mx.example.com; spf=none; dkim=none; dmarc=none\n"
+            "Authentication-Results: forged.attacker.example; spf=pass; dkim=pass header.d=github.com; dmarc=pass\n"
+            "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\nFake alert\n"
+        ).encode("utf-8")
+        self.assertFalse(pa.is_whitelisted(pa.parse_raw_email(forged_lower_eml, cfg), cfg))
+
+        # 正規: 最上位で From とアライメント一致した DKIM pass（DMARC未記載でも通過可）
+        aligned_dkim_eml = (
+            "From: GitHub <noreply@github.com>\n"
+            "To: user@example.com\n"
+            "Subject: Normal\n"
+            "Authentication-Results: mx.example.com; spf=none; dkim=pass header.d=github.com\n"
+            "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\nHello\n"
+        ).encode("utf-8")
+        self.assertTrue(pa.is_whitelisted(pa.parse_raw_email(aligned_dkim_eml, cfg), cfg))
+
+    def test_cache_poisoning_same_message_id_different_body_blocked(self) -> None:
+        calls = {"count": 0}
+
+        def fake_gemini(api_key: str, model: str, prompt: str, timeout: int, **kwargs):
+            calls["count"] += 1
+            is_bad = "偽ログイン" in prompt
+            return {
+                "verdict": "phishing" if is_bad else "legitimate",
+                "confidence": 0.98,
+                "impersonated_brand": "銀行" if is_bad else "",
+                "signals": ["test"],
+                "reason": "phish" if is_bad else "ok",
+            }
+
+        benign = (
+            "From: a@example.net\nTo: user@example.com\nSubject: Regular Notice\n"
+            "Message-ID: <reused-id-999@example.net>\n"
+            "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n"
+            "こんにちは、通常のご案内メールです。\n"
+        ).encode("utf-8")
+        poisoned = (
+            "From: a@example.net\nTo: user@example.com\nSubject: Regular Notice\n"
+            "Message-ID: <reused-id-999@example.net>\n"
+            "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n"
+            "偽ログイン画面へ誘導します。口座情報を入力してください。\n"
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "cache.sqlite3"
+            cfg = dict(pa.DEFAULT_CONFIG)
+            r1 = pa.analyze_email_bytes(
+                benign, cfg, api_key="k", use_cache=True, write_log=False, cache_db_path=db_path, caller_fn=fake_gemini
+            )
+            r2 = pa.analyze_email_bytes(
+                poisoned, cfg, api_key="k", use_cache=True, write_log=False, cache_db_path=db_path, caller_fn=fake_gemini
+            )
+            self.assertEqual(calls["count"], 2)  # 同一Message-IDでも本文違いはキャッシュ汚染されない
+            self.assertEqual(r1["action"], "OK")
+            self.assertEqual(r2["action"], "JUNK")
+
+    def test_spoofed_unauth_flood_does_not_block_legit_authenticated_sender(self) -> None:
+        def ok_gemini(*args, **kwargs):
+            return {
+                "verdict": "legitimate",
+                "confidence": 0.99,
+                "impersonated_brand": "",
+                "signals": [],
+                "reason": "legit",
+            }
+
+        spoofed_emls = [
+            (
+                "From: Important Client <billing@client.example>\n"
+                "To: user@example.com\n"
+                f"Subject: Spam #{i}\n"
+                f"Date: Fri, 27 Nov 2026 10:{10 + i:02d}:00 +0900\n"
+                f"Message-ID: <spoof-{i}@attacker.example>\n"
+                "Authentication-Results: mx.example.com; spf=fail; dkim=none; dmarc=fail\n\n"
+                f"Fake message {i}\n"
+            ).encode("utf-8")
+            for i in range(5)
+        ]
+        legit_eml = (
+            "From: Important Client <billing@client.example>\n"
+            "To: user@example.com\n"
+            "Subject: Real Invoice\n"
+            "Date: Fri, 27 Nov 2026 10:12:30 +0900\n"
+            "Message-ID: <real-inv-1@client.example>\n"
+            "Authentication-Results: mx.example.com; spf=pass; dkim=pass header.d=client.example; dmarc=pass\n\n"
+            "Attached is your monthly invoice for services rendered.\n"
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "cache.sqlite3"
+            cfg = dict(pa.DEFAULT_CONFIG)
+            cfg["flood_threshold"] = 5
+            res = pa.analyze_emails_batch(
+                [*spoofed_emls, legit_eml],
+                cfg,
+                api_key="k",
+                use_cache=False,
+                write_log=False,
+                cache_db_path=db_path,
+                caller_fn=ok_gemini,
+            )
+            # 偽装連投5通はすべて JUNK、正規の認証済み1通は巻き込まれず OK
+            self.assertTrue(all(r["action"] == "JUNK" for r in res[:5]))
+            self.assertEqual(res[5]["action"], "OK")
+
+    def test_ansi_escape_control_chars_stripped(self) -> None:
+        raw = (
+            "From: Bad <bad@spam.example>\n"
+            "To: user@example.com\n"
+            "Subject: Hello \x1b[31mRED\x1b[0m \x1b]0;PWNED\x07 World\n"
+            "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n"
+            "Body with \x1b[2J clear screen\x00null\n"
+        ).encode("utf-8")
+        parsed = pa.parse_raw_email(raw, dict(pa.DEFAULT_CONFIG))
+        self.assertNotIn("\x1b", parsed["subject"])
+        self.assertNotIn("\x07", parsed["subject"])
+        self.assertNotIn("\x1b", parsed["body_text"])
+        self.assertNotIn("\x00", parsed["body_text"])
+
+    def test_received_timestamp_overrides_forged_date_and_clamps_future(self) -> None:
+        import email.utils
+        import time as _time
+
+        # 攻撃者が Date を大きくずらして偽装しても、最上位 Received 時刻が使われる
+        recv_date = "Fri, 27 Nov 2026 10:00:00 +0900"
+        expected_ts = int(email.utils.parsedate_to_datetime(recv_date).timestamp())
+        eml_with_received = (
+            f"Received: from mx.attacker.example by mx.example.com; {recv_date}\n"
+            "From: sp@spam.example\n"
+            "Date: Thu, 01 Jan 2026 00:00:00 +0900\n"
+            "Subject: Forged Date\n\nBody\n"
+        ).encode("utf-8")
+        p1 = pa.parse_raw_email(eml_with_received, dict(pa.DEFAULT_CONFIG))
+        self.assertEqual(p1["date_ts"], expected_ts)
+
+        # 未来の日時（2099年）に偽装された Date は現在時刻付近にクランプされる
+        future_eml = (
+            "From: sp@spam.example\n"
+            "Date: Fri, 01 Jan 2099 00:00:00 +0000\n"
+            "Subject: Future Date\n\nBody\n"
+        ).encode("utf-8")
+        p2 = pa.parse_raw_email(future_eml, dict(pa.DEFAULT_CONFIG))
+        self.assertLessEqual(p2["date_ts"], int(_time.time()) + 305)
+
+    def test_plistlib_handles_special_chars_in_project_path(self) -> None:
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as td:
+            plist_path = Path(td) / "test.plist"
+            tricky_dir = '/tmp/R&D "quoted" <dir>'
+            payload = {
+                "Label": "com.local.test",
+                "ProgramArguments": ["/usr/bin/python3", f"{tricky_dir}/scan_inbox.py"],
+                "StartInterval": 300,
+            }
+            with plist_path.open("wb") as f:
+                plistlib.dump(payload, f)
+            loaded = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(loaded["ProgramArguments"][1], f"{tricky_dir}/scan_inbox.py")
+
 
 if __name__ == "__main__":
     unittest.main()
