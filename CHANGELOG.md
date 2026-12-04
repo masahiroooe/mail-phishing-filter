@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-04
+
+### Performance
+- **Mail.app 受信ルールの完全非同期化（UIブロック解消）**: `mail_rule.applescript` が同期的に Gemini API 応答を待つ構造を廃止し、対象アカウント名のみ取得して `scan_inbox.py --on-arrival` をバックグラウンド非同期起動する単一パイプラインへ統合（IMAP/POP 共通化・二重ダンプ解消、`scan.pending` による到着取りこぼし防止付き）。
+- **2段階・単一 AppleScript 高速ポーリング**: `PEEK_ACCOUNTS_SCRIPT` を新設し、1回の `osascript` 起動で全アカウントの先頭1通（並び順キャッシュ時は `message -1` 取得も省略）を確認して新着なし・空・INBOXなしアカウントを即スキップ。
+- **巨大添付メールの軽量取得フォールバック**: `message size > 1MB`（`max_source_bytes`）のメールは `source of m` 全量コピーの代わりに `all headers` + `content` の軽量フォーマットで取得・解析し、数MBの Base64 転送を回避。
+- **安全ガード付き「認証済み常連送信者」高速パス**: SQLite `sender_trust` テーブルを追加。過去30日に認証整合ありで連続3通以上正規（確信度 ≥ 0.95・悪性0件）かつ今回も認証整合・異常ゼロ・添付なし・既知ドメインリンクのみの場合に API 呼び出しをスキップ（未知リンク・添付・認証失敗があれば必ず AI へフォールバック）。
+- **Gemini API クライアント通信最適化**: プロンプトをコンパクト JSON 化＋不要な `to` フィールド除外、`http.client.HTTPSConnection` による Keep-Alive 接続再利用、SDK有無チェックのキャッシュ、デフォルト `max_body_chars: 2000` / `batch_interval_seconds: 0.5` へ最適化。
+
+### Added
+- `./setup.sh suggest-whitelist [件数]` コマンドを追加（過去実績から認証通過・誤検知0の常連ドメインを提案）し、`./setup.sh allow` の複数ドメイン指定・形式検証・`600` 権限維持に対応。
+- 高速パス・未知リンク/添付/認証失敗ガード・軽量巨大メール解析・2段階 Peek・コンパクトプロンプトのユニットテスト5件を追加（計34件）。
+
 ## [1.0.3] - 2026-12-01
 
 ### Security

@@ -965,6 +965,207 @@ class TestPhishingAnalyzer(unittest.TestCase):
             loaded = plistlib.loads(plist_path.read_bytes())
             self.assertEqual(loaded["ProgramArguments"][1], f"{tricky_dir}/scan_inbox.py")
 
+    def test_trusted_sender_fastpass_and_unknown_link_security_guard(self) -> None:
+        calls = {"count": 0}
+
+        def fake_gemini(api_key: str, model: str, prompt: str, timeout: int, **kwargs):
+            calls["count"] += 1
+            is_evil = "evil-phish.example" in prompt
+            return {
+                "verdict": "phishing" if is_evil else "legitimate",
+                "confidence": 0.99,
+                "impersonated_brand": "Trusted" if is_evil else "",
+                "signals": ["evil link"] if is_evil else ["ok"],
+                "reason": "evil" if is_evil else "ok",
+            }
+
+        def _make_eml(idx: int, link_url: str, extra_headers: str = "") -> bytes:
+            return (
+                "From: News <news@trusted.example>\n"
+                "To: user@example.com\n"
+                f"Subject: Weekly Issue #{idx}\n"
+                f"Date: Thu, 03 Dec 2026 10:{10 + idx:02d}:00 +0900\n"
+                f"Message-ID: <trusted-{idx}@trusted.example>\n"
+                "Authentication-Results: mx.example.com; spf=pass; dkim=pass header.d=trusted.example; dmarc=pass\n"
+                f"{extra_headers}"
+                "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n"
+                f"今週のニュース第{idx}号をお届けします。詳細はこちら: {link_url}\n"
+            ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "cache.sqlite3"
+            cfg = dict(pa.DEFAULT_CONFIG)
+            cfg["trusted_sender_min_count"] = 3
+            cfg["flood_threshold"] = 20
+
+            # 1〜3通目は Gemini で通常判定・信頼学習
+            for i in range(1, 4):
+                r = pa.analyze_email_bytes(
+                    _make_eml(i, f"https://trusted.example/news/{i}"),
+                    cfg,
+                    api_key="k",
+                    use_cache=True,
+                    write_log=False,
+                    cache_db_path=db_path,
+                    caller_fn=fake_gemini,
+                )
+                self.assertEqual(r["action"], "OK")
+            self.assertEqual(calls["count"], 3)
+
+            # 4通目: 認証整合＆既知ドメインリンクのみ → 高速パスで API スキップ
+            r4 = pa.analyze_email_bytes(
+                _make_eml(4, "https://sub.trusted.example/news/4"),
+                cfg,
+                api_key="k",
+                use_cache=True,
+                write_log=False,
+                cache_db_path=db_path,
+                caller_fn=fake_gemini,
+            )
+            self.assertEqual(calls["count"], 3)
+            self.assertEqual(r4["action"], "OK")
+            self.assertEqual(r4["model"], "rule:trusted-sender")
+
+            # 5通目: 未知の外部リンクを含む → 安全ガードで高速パスを拒否し Gemini へ回す
+            r5 = pa.analyze_email_bytes(
+                _make_eml(5, "https://evil-phish.example/login"),
+                cfg,
+                api_key="k",
+                use_cache=True,
+                write_log=False,
+                cache_db_path=db_path,
+                caller_fn=fake_gemini,
+            )
+            self.assertEqual(calls["count"], 4)
+            self.assertEqual(r5["action"], "JUNK")
+
+            # 6通目: 一度悪性判定が出た送信者は以降クリーンでも高速パス無効化（必ず Gemini へ）
+            r6 = pa.analyze_email_bytes(
+                _make_eml(6, "https://trusted.example/news/6"),
+                cfg,
+                api_key="k",
+                use_cache=True,
+                write_log=False,
+                cache_db_path=db_path,
+                caller_fn=fake_gemini,
+            )
+            self.assertEqual(calls["count"], 5)
+            self.assertEqual(r6["action"], "OK")
+
+    def test_trusted_sender_fastpass_blocked_on_attachment_or_unaligned_auth(self) -> None:
+        calls = {"count": 0}
+
+        def ok_gemini(*args, **kwargs):
+            calls["count"] += 1
+            return {
+                "verdict": "legitimate",
+                "confidence": 0.99,
+                "impersonated_brand": "",
+                "signals": [],
+                "reason": "ok",
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "cache.sqlite3"
+            cfg = dict(pa.DEFAULT_CONFIG)
+            cfg["trusted_sender_min_count"] = 2
+            cfg["flood_threshold"] = 20
+
+            for i in range(1, 3):
+                eml = (
+                    "From: Ops <ops@corp.example>\nSubject: Report\n"
+                    f"Message-ID: <corp-{i}@corp.example>\n"
+                    "Authentication-Results: mx.example.com; dkim=pass header.d=corp.example; dmarc=pass\n"
+                    "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n"
+                    f"定例レポート #{i} です。\n"
+                ).encode("utf-8")
+                pa.analyze_email_bytes(
+                    eml, cfg, api_key="k", use_cache=True, write_log=False, cache_db_path=db_path, caller_fn=ok_gemini
+                )
+            self.assertEqual(calls["count"], 2)
+
+            # 添付ファイルありメールは高速パスさせず必ず AI へ
+            attach_eml = (
+                "From: Ops <ops@corp.example>\nSubject: Invoice\n"
+                "Message-ID: <corp-att@corp.example>\n"
+                "Authentication-Results: mx.example.com; dkim=pass header.d=corp.example; dmarc=pass\n"
+                'MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary="b1"\n\n'
+                "--b1\nContent-Type: text/plain; charset=UTF-8\n\n添付ファイルをご確認ください。\n"
+                '--b1\nContent-Type: application/zip; name="inv.zip"\n'
+                'Content-Disposition: attachment; filename="inv.zip"\n\nPK\n--b1--\n'
+            ).encode("utf-8")
+            pa.analyze_email_bytes(
+                attach_eml, cfg, api_key="k", use_cache=True, write_log=False, cache_db_path=db_path, caller_fn=ok_gemini
+            )
+            self.assertEqual(calls["count"], 3)
+
+            # 認証失敗メールも高速パスさせない
+            unauth_eml = (
+                "From: Ops <ops@corp.example>\nSubject: Spoof\n"
+                "Message-ID: <corp-spoof@corp.example>\n"
+                "Authentication-Results: mx.example.com; spf=fail; dkim=none; dmarc=fail\n"
+                "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n認証失敗テスト。\n"
+            ).encode("utf-8")
+            pa.analyze_email_bytes(
+                unauth_eml, cfg, api_key="k", use_cache=True, write_log=False, cache_db_path=db_path, caller_fn=ok_gemini
+            )
+            self.assertEqual(calls["count"], 4)
+
+    def test_lightweight_huge_email_fallback_parsing(self) -> None:
+        raw = (
+            "X-Mail-Filter-Lightweight: 1\n"
+            "From: BigSender <sender@big.example>\n"
+            "Subject: Huge Attachment Notice\n"
+            "Message-ID: <huge-1@big.example>\n"
+            "Authentication-Results: mx.example.com; spf=pass; dkim=pass header.d=big.example; dmarc=pass\n"
+            'Content-Type: multipart/mixed; boundary="never-present-boundary"\n\n'
+            "大容量添付付きメールの本文テキストです。確認先: https://big.example/doc\n"
+        ).encode("utf-8")
+        parsed = pa.parse_raw_email(raw, dict(pa.DEFAULT_CONFIG))
+        self.assertEqual(parsed["from_addr"], "sender@big.example")
+        self.assertEqual(parsed["auth"]["dmarc"], "pass")
+        self.assertIn("大容量添付付きメール", parsed["body_text"])
+        self.assertTrue(any(l["domain"] == "big.example" for l in parsed["links"]))
+
+    def test_peek_accounts_parsing_and_skip_decision(self) -> None:
+        import scan_inbox
+        from mail_phishing_filter.mail_applescript import parse_peek_lines, update_account_order_hint
+
+        raw_peek = "\n".join(
+            [
+                "AccEmpty\t\tEMPTY\tfront\t\t",
+                "AccNoInbox\t\tNO_INBOX\tfront\t\t",
+                "AccSame\ta@example.com\tOK\tfront\t100\t2026-12-04 12:00:00",
+                "AccNew\tb@example.com\tOK\tback\t205\t2026-12-04 12:05:00",
+            ]
+        )
+        rows = parse_peek_lines(raw_peek)
+        self.assertEqual(len(rows), 4)
+        self.assertFalse(scan_inbox._account_has_new_mail(rows[0], "2026-12-04 12:00:00", ["1"], False))
+        self.assertFalse(scan_inbox._account_has_new_mail(rows[1], "2026-12-04 12:00:00", ["1"], False))
+        # 同一秒かつ既処理ID一致 → 新着なし即スキップ
+        self.assertFalse(scan_inbox._account_has_new_mail(rows[2], "2026-12-04 12:00:00", ["100"], False))
+        # 同一秒でも未処理ID → 新着あり
+        self.assertTrue(scan_inbox._account_has_new_mail(rows[2], "2026-12-04 12:00:00", ["99"], False))
+        # 新しい秒 → 新着あり
+        self.assertTrue(scan_inbox._account_has_new_mail(rows[3], "2026-12-04 12:00:00", ["200"], False))
+
+        st: dict = {"accounts": {}}
+        self.assertTrue(update_account_order_hint(st, "AccNew", "back"))
+        self.assertFalse(update_account_order_hint(st, "AccNew", "back"))
+        self.assertEqual(st["accounts"]["AccNew"]["order"], "back")
+
+    def test_compact_prompt_excludes_to_and_indent(self) -> None:
+        from mail_phishing_filter.gemini_client import build_analysis_prompt, build_batch_analysis_prompt
+
+        parsed = pa.parse_raw_email(SAMPLE_LEGIT_EML, dict(pa.DEFAULT_CONFIG))
+        single_prompt = build_analysis_prompt(parsed)
+        batch_prompt = build_batch_analysis_prompt([parsed])
+        self.assertNotIn('"to":', single_prompt)
+        self.assertNotIn('\n  "subject"', single_prompt)
+        self.assertNotIn('"to":', batch_prompt)
+        self.assertNotIn('\n  "emails"', batch_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

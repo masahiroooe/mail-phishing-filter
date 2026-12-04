@@ -27,7 +27,9 @@ from .gemini_client import (
     call_gemini_with_retry,
 )
 from .local_rules import (
+    are_links_trusted_for_sender,
     detect_obvious_nonsense,
+    get_aligned_auth_domain,
     has_aligned_auth,
     matches_whitelist,
     prepare_whitelist,
@@ -37,10 +39,12 @@ from .storage import (
     count_content_burst,
     count_sender_burst,
     get_cached_result,
+    get_sender_trust,
     open_db_session,
     put_cached_result,
     record_content_events,
     record_sender_events,
+    update_sender_trust,
 )
 
 
@@ -193,8 +197,8 @@ def analyze_emails_batch(
 
     cfg = cfg or load_config()
     eff_batch_size = max(1, int(batch_size or cfg.get("batch_size", 10)))
-    max_batch_chars = int(cfg.get("max_batch_body_chars", 24000))
-    batch_interval = float(cfg.get("batch_interval_seconds", 2.0))
+    max_batch_chars = int(cfg.get("max_batch_body_chars", 20000))
+    batch_interval = float(cfg.get("batch_interval_seconds", 0.5))
     max_retries = int(cfg.get("max_retries", 3))
     model = str(cfg.get("model", DEFAULT_CONFIG["model"]))
     timeout_s = int(cfg.get("timeout_seconds", 35))
@@ -204,6 +208,9 @@ def analyze_emails_batch(
     content_flood_window = int(cfg.get("content_flood_window_seconds", 3600))
     content_flood_threshold = int(cfg.get("content_flood_threshold", 3))
     nonsense_enabled = bool(cfg.get("nonsense_filter_enabled", True))
+    fastpass_enabled = bool(cfg.get("trusted_sender_fastpass_enabled", True))
+    fastpass_min_count = max(1, int(cfg.get("trusted_sender_min_count", 3)))
+    fastpass_min_conf = float(cfg.get("trusted_sender_min_confidence", 0.95))
     is_dry = dry_run or bool(cfg.get("dry_run", False))
 
     wl_addrs, wl_domains, wl_require_auth = prepare_whitelist(cfg)
@@ -328,10 +335,62 @@ def analyze_emails_batch(
                     results[idx] = cached
                     continue
 
+            # 安全ガード付き「認証済み常連送信者」高速パス（未知リンク・添付・異常ゼロ時のみAPIスキップ）
+            if use_cache and fastpass_enabled:
+                aligned_dom = get_aligned_auth_domain(parsed)
+                if (
+                    aligned_dom
+                    and parsed["from_addr"]
+                    and not parsed["heuristic_notes"]
+                    and not parsed["attachments"]
+                ):
+                    trust = get_sender_trust(conn, parsed["from_addr"], aligned_dom)
+                    if (
+                        trust
+                        and trust["bad_count"] == 0
+                        and trust["clean_count"] >= fastpass_min_count
+                        and are_links_trusted_for_sender(
+                            parsed["links"], parsed["from_domain"], trust["known_link_domains"]
+                        )
+                    ):
+                        results[idx] = _build_local_rule_record(
+                            parsed,
+                            cfg,
+                            dry_run,
+                            recommended_action="OK",
+                            verdict="legitimate",
+                            model_tag="rule:trusted-sender",
+                            signal=f"認証済み常連送信者（過去{trust['clean_count']}通正規・既知リンクのみ）",
+                            reason="認証整合・異常なし・既知リンクのみの常連送信者のため高速通過",
+                        )
+                        continue
+
             pending.append((idx, parsed))
 
     # フェーズ2: Gemini API 通信（DB ロックを保持しないため並列実行しても競合しない）
     new_cache_entries: list[tuple[str, dict[str, Any]]] = []
+    trust_updates: list[tuple[str, str, bool, set[str]]] = []
+
+    def _collect_trust_update(parsed_item: dict[str, Any], record: dict[str, Any]) -> None:
+        aligned_dom = get_aligned_auth_domain(parsed_item)
+        if not aligned_dom or not parsed_item["from_addr"]:
+            return
+        verd = str(record.get("verdict", "")).lower()
+        conf = float(record.get("confidence", 0.0))
+        if (
+            verd == "legitimate"
+            and conf >= fastpass_min_conf
+            and not parsed_item["heuristic_notes"]
+            and not parsed_item["attachments"]
+        ):
+            link_doms = {
+                str(l.get("domain", "")).lower()
+                for l in parsed_item.get("links", [])
+                if l.get("domain") and not l.get("display_url_mismatch") and not l.get("is_punycode")
+            }
+            trust_updates.append((parsed_item["from_addr"], aligned_dom, True, link_doms))
+        elif verd in ("phishing", "suspicious"):
+            trust_updates.append((parsed_item["from_addr"], aligned_dom, False, set()))
     if pending:
         key = api_key if api_key is not None else get_api_key()
         if not key:
@@ -371,6 +430,7 @@ def analyze_emails_batch(
                         rec = _build_result_record(parsed, llm_res, cfg, model, dry_run)
                         if use_cache:
                             new_cache_entries.append((parsed["cache_key"], rec))
+                        _collect_trust_update(parsed, rec)
                     except Exception as exc:
                         rec = _build_error_record(
                             parsed,
@@ -418,6 +478,7 @@ def analyze_emails_batch(
                             rec = _build_result_record(parsed, llm_item, cfg, model, dry_run)
                             if use_cache:
                                 new_cache_entries.append((parsed["cache_key"], rec))
+                            _collect_trust_update(parsed, rec)
                         results[orig_idx] = rec
                         history_buffer.append(rec)
                 except Exception as exc:
@@ -427,11 +488,19 @@ def analyze_emails_batch(
                         results[orig_idx] = rec
                         history_buffer.append(rec)
 
-    # フェーズ3: 新規キャッシュのみ短時間セッションで一括保存
-    if new_cache_entries:
+    # フェーズ3: 新規キャッシュと送信者信頼プロファイルを短時間セッションで一括保存
+    if new_cache_entries or trust_updates:
         with open_db_session(cache_db_path) as conn:
             for ckey, rec in new_cache_entries:
                 put_cached_result(conn, ckey, rec)
+            for addr, aligned_dom, is_clean, link_doms in trust_updates:
+                update_sender_trust(
+                    conn,
+                    addr,
+                    aligned_dom,
+                    is_clean=is_clean,
+                    link_domains=link_doms,
+                )
 
     if write_log and history_buffer:
         log_level = str(cfg.get("log_level", "warn")).lower()

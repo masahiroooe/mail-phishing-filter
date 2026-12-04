@@ -2,7 +2,8 @@
 """
 Mac標準「メール」アプリの受信トレイ（全アカウント）を差分スキャンする補助 CLI。
 
-AppleScript による Mail.app 操作と状態管理は `mail_phishing_filter/mail_applescript.py`、
+AppleScript による Mail.app 操作（2段階高速ポーリング）と状態管理は
+`mail_phishing_filter/mail_applescript.py`、
 フィッシング判定パイプラインは `mail_phishing_filter/analyzer.py` に分離されています。
 """
 
@@ -13,6 +14,7 @@ from contextlib import contextmanager
 import datetime
 import fcntl
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -25,19 +27,23 @@ from mail_phishing_filter.mail_applescript import (
     DUMP_ACCOUNT_INBOX_SCRIPT,
     DUMP_SELECTED_SCRIPT,
     LIST_ACCOUNTS_SCRIPT,
+    PEEK_ACCOUNTS_SCRIPT,
     apply_actions_batched,
     dump_account_inbox,
     dump_selected_messages,
     is_mail_app_running,
     list_accounts,
     load_scan_state,
+    peek_accounts,
     save_scan_state,
     send_macos_notification,
+    update_account_order_hint,
     update_account_watermark,
 )
 from mail_phishing_filter.storage import trim_text_log
 
 LOCK_PATH = CONFIG_DIR / "scan.lock"
+PENDING_RESCAN_PATH = CONFIG_DIR / "scan.pending"
 AUTO_SCAN_LOG_PATH = CONFIG_DIR / "auto_scan.log"
 
 __all__ = [
@@ -45,6 +51,7 @@ __all__ = [
     "DUMP_ACCOUNT_INBOX_SCRIPT",
     "DUMP_SELECTED_SCRIPT",
     "LIST_ACCOUNTS_SCRIPT",
+    "PEEK_ACCOUNTS_SCRIPT",
     "STATE_PATH",
     "acquire_scan_lock",
     "load_scan_state",
@@ -56,6 +63,25 @@ __all__ = [
 
 def _now_str() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _mark_pending_rescan(pending_path: Path = PENDING_RESCAN_PATH) -> None:
+    try:
+        pending_path.parent.mkdir(parents=True, exist_ok=True)
+        pending_path.write_text("1\n", encoding="utf-8")
+        os.chmod(pending_path, 0o600)
+    except OSError:
+        pass
+
+
+def _consume_pending_rescan(pending_path: Path = PENDING_RESCAN_PATH) -> bool:
+    if not pending_path.exists():
+        return False
+    try:
+        pending_path.unlink()
+        return True
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -99,10 +125,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=int, default=300, help="アカウント1件あたりの AppleScript タイムアウト秒数（デフォルト: 300秒）")
     parser.add_argument("--batch-size", type=int, default=10, help="Gemini 1リクエストにまとめる最大メール通数（デフォルト: 10）")
     parser.add_argument("--if-mail-running", action="store_true", help="Mail.app が起動している場合のみ実行する（定期実行向け）")
+    parser.add_argument("--on-arrival", action="store_true", help="受信ルールからの非同期起動モード（別スキャン実行中なら再スキャン要求を残して即終了）")
     parser.add_argument("--quiet", action="store_true", help="情報レベルの出力を抑止し、エラー・警告のみ日時付きで出力する（定期実行向け）")
     parser.add_argument("--no-cache", action="store_true", help="キャッシュを無視して再判定")
     parser.add_argument("--json", action="store_true", help="結果をJSONで出力")
     return parser
+
+
+def _account_has_new_mail(
+    peek_row: dict[str, str],
+    effective_cutoff: str,
+    seen_ids: list[str],
+    ignore_state: bool,
+) -> bool:
+    """Phase A の先頭1通情報だけで、そのアカウントに未処理メールがあるか即断する。"""
+    status = peek_row.get("status", "")
+    if status in ("EMPTY", "NO_INBOX"):
+        return False
+    if ignore_state or not effective_cutoff or status != "OK":
+        return True
+    top_iso = peek_row.get("top_iso", "")
+    top_id = peek_row.get("top_id", "")
+    if not top_iso:
+        return True
+    if top_iso < effective_cutoff:
+        return False
+    if top_iso == effective_cutoff and top_id and top_id in seen_ids:
+        return False
+    return True
 
 
 def _collect_messages(
@@ -110,30 +160,51 @@ def _collect_messages(
     state: dict[str, Any],
     since_days_iso: str,
     tmp_dir: str,
-) -> tuple[list[dict[str, str]], set[str]]:
-    """アカウントごとに独立して新着メールを収集する（1アカウント失敗でも後続を継続）。"""
+    cfg: dict[str, Any],
+) -> tuple[list[dict[str, str]], set[str], dict[str, str], bool]:
+    """2段階方式で新着メールを収集する（Phase A: 1回の一括Peek → Phase B: 差分アカウントのみ取得）。"""
     verbose = (not args.json) and (not args.quiet)
     failed_accounts: set[str] = set()
+    order_hints: dict[str, str] = {}
+    state_dirty = False
+    max_source_bytes = int(cfg.get("max_source_bytes", 1048576))
 
     if args.selected:
         if verbose:
             print("Mail.app で選択中のメールを取得中...", file=sys.stderr, flush=True)
-        return dump_selected_messages(tmp_dir), failed_accounts
+        return dump_selected_messages(tmp_dir, max_source_bytes=max_source_bytes), failed_accounts, order_hints, False
 
     if verbose:
-        print("Mail.app のアカウント一覧を取得中...", file=sys.stderr, flush=True)
+        print("Mail.app の各アカウント先頭メールを一括確認中...", file=sys.stderr, flush=True)
 
+    # Phase A: 全有効アカウントを1回の osascript で超軽量確認
+    peek_rows = peek_accounts(state=state, timeout=min(args.timeout, 60))
     items: list[dict[str, str]] = []
     acc_filter = args.account.lower()
-    for acc_name, acc_addrs in list_accounts():
+
+    for row in peek_rows:
+        acc_name = row["account"]
+        acc_addrs = row["addresses"]
         if acc_filter and (acc_filter not in acc_name.lower()) and (acc_filter not in acc_addrs.lower()):
             continue
+
+        order = row.get("order", "front")
+        if row.get("status") == "OK":
+            order_hints[acc_name] = order
+            if update_account_order_hint(state, acc_name, order):
+                state_dirty = True
 
         acc_state = state.get("accounts", {}).get(acc_name, {})
         saved_iso = "" if args.ignore_state else acc_state.get("last_received_iso", "")
         saved_ids = [] if args.ignore_state else list(acc_state.get("last_seen_ids", []))
         effective_cutoff = max(saved_iso, since_days_iso) if (saved_iso or since_days_iso) else ""
         seen_ids = saved_ids if (effective_cutoff and effective_cutoff == saved_iso) else []
+
+        if not _account_has_new_mail(row, effective_cutoff, seen_ids, args.ignore_state):
+            if verbose:
+                status_tag = "空/INBOXなし" if row.get("status") in ("EMPTY", "NO_INBOX") else "新着なし（即スキップ）"
+                print(f"  [{acc_name}] {status_tag}", file=sys.stderr, flush=True)
+            continue
 
         if verbose:
             label = (
@@ -143,6 +214,7 @@ def _collect_messages(
             )
             print(f"  [{acc_name}] {label}...", file=sys.stderr, flush=True)
 
+        # Phase B: 差分ありのアカウントだけ実際に .eml を取得
         try:
             acc_items = dump_account_inbox(
                 acc_name,
@@ -151,6 +223,8 @@ def _collect_messages(
                 tmp_dir,
                 args.timeout,
                 seen_ids_at_cutoff=seen_ids,
+                known_order=order_hints.get(acc_name, ""),
+                max_source_bytes=max_source_bytes,
             )
             items.extend(acc_items)
             if verbose:
@@ -163,7 +237,7 @@ def _collect_messages(
                 flush=True,
             )
 
-    return items, failed_accounts
+    return items, failed_accounts, order_hints, state_dirty
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -186,10 +260,23 @@ def main(argv: list[str] | None = None) -> int:
 
     with acquire_scan_lock() as acquired:
         if not acquired:
-            if not args.json and not args.if_mail_running and not args.quiet:
+            if args.on_arrival:
+                # 実行中の別スキャンに「追加到着あり」を通知して即終了（多重プロセス防止＋取りこぼしゼロ）
+                _mark_pending_rescan()
+            elif not args.json and not args.if_mail_running and not args.quiet:
                 print("別のスキャンプロセスが実行中のためスキップしました。", file=sys.stderr)
             return 0
-        return _run_scan(args)
+
+        rc = _run_scan(args)
+        # 実行中に着信トリガーが追加されていた場合、ロック解放前に最大2回だけ追いつきスキャン
+        if not args.selected and args.apply:
+            for _ in range(2):
+                if not _consume_pending_rescan():
+                    break
+                follow_args = argparse.Namespace(**vars(args))
+                follow_args.account = ""  # 追加着信は別アカウントの可能性もあるため全アカウント軽量Peek
+                rc = _run_scan(follow_args)
+        return rc
 
 
 def _run_scan(args: argparse.Namespace) -> int:
@@ -206,7 +293,9 @@ def _run_scan(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="scan_mail_") as tmp_dir:
         try:
-            items, failed_accounts = _collect_messages(args, state, since_days_iso, tmp_dir)
+            items, failed_accounts, order_hints, state_dirty = _collect_messages(
+                args, state, since_days_iso, tmp_dir, cfg
+            )
         except Exception as exc:
             print(f"{_now_str()} [ERROR] Mail.app 接続エラー: {exc}", file=sys.stderr)
             if verbose:
@@ -218,6 +307,8 @@ def _run_scan(args: argparse.Namespace) -> int:
             return 1
 
         if not items:
+            if should_save_state and state_dirty and not args.selected:
+                save_scan_state(state)
             if verbose:
                 print("\n前回スキャン以降の新着メールはありませんでした。")
             elif args.json:
@@ -283,7 +374,9 @@ def _run_scan(args: argparse.Namespace) -> int:
     if pending_actions:
         try:
             applied_status_map = apply_actions_batched(
-                pending_actions, search_window=max(args.limit * 2, 50)
+                pending_actions,
+                search_window=max(args.limit * 2, 50),
+                order_hints=order_hints,
             )
         except Exception as exc:
             print(f"{_now_str()} [ERROR] 振り分け適用エラー: {exc}", file=sys.stderr)
@@ -338,10 +431,14 @@ def _run_scan(args: argparse.Namespace) -> int:
             if acc_name in account_had_error:
                 continue
             if update_account_watermark(
-                state, acc_name, newest_iso, seen_ids_at_newest.get(acc_name)
+                state,
+                acc_name,
+                newest_iso,
+                seen_ids_at_newest.get(acc_name),
+                order=order_hints.get(acc_name),
             ):
                 updated_accounts.append((acc_name, newest_iso))
-        if updated_accounts:
+        if updated_accounts or state_dirty:
             save_scan_state(state)
 
     if (not dry_run) and cfg.get("notify_on_junk", True):

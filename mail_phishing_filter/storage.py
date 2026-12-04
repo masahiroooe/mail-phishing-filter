@@ -54,6 +54,17 @@ def init_cache_db(db_path: Path = CACHE_DB_PATH) -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_content_events_hash_ts
         ON content_events (content_hash, event_ts);
+        CREATE TABLE IF NOT EXISTS sender_trust (
+            from_addr TEXT NOT NULL,
+            aligned_domain TEXT NOT NULL,
+            clean_count INTEGER NOT NULL DEFAULT 0,
+            bad_count INTEGER NOT NULL DEFAULT 0,
+            known_link_domains TEXT NOT NULL DEFAULT '[]',
+            last_seen_ts INTEGER NOT NULL,
+            PRIMARY KEY (from_addr, aligned_domain)
+        );
+        CREATE INDEX IF NOT EXISTS idx_sender_trust_last_seen
+        ON sender_trust (last_seen_ts);
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -73,6 +84,7 @@ def _maybe_prune_old_records(conn: sqlite3.Connection, now_ts: int) -> None:
     conn.execute("DELETE FROM verdicts WHERE created_at < ?", (cutoff,))
     conn.execute("DELETE FROM sender_events WHERE event_ts < ?", (cutoff,))
     conn.execute("DELETE FROM content_events WHERE event_ts < ?", (cutoff,))
+    conn.execute("DELETE FROM sender_trust WHERE last_seen_ts < ?", (cutoff,))
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_prune_ts', ?)",
         (str(now_ts),),
@@ -239,6 +251,80 @@ def put_cached_result(
         conn.execute(
             "INSERT OR REPLACE INTO verdicts (cache_key, created_at, result_json) VALUES (?, ?, ?)",
             (cache_key, int(time.time()), json.dumps(result, ensure_ascii=False)),
+        )
+    except Exception:
+        pass
+
+
+def get_sender_trust(
+    conn: sqlite3.Connection | None, from_addr: str, aligned_domain: str
+) -> dict[str, Any] | None:
+    """認証済み送信者の過去30日信頼実績（clean_count / bad_count / 既出リンクドメイン）を取得する。"""
+    if conn is None or not from_addr or not aligned_domain:
+        return None
+    try:
+        row = conn.execute(
+            """
+            SELECT clean_count, bad_count, known_link_domains, last_seen_ts
+            FROM sender_trust
+            WHERE from_addr = ? AND aligned_domain = ?
+            """,
+            (from_addr.lower(), aligned_domain.lower()),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            domains = {
+                str(d).lower()
+                for d in json.loads(row[2] or "[]")
+                if isinstance(d, str) and d.strip()
+            }
+        except Exception:
+            domains = set()
+        return {
+            "clean_count": int(row[0]),
+            "bad_count": int(row[1]),
+            "known_link_domains": domains,
+            "last_seen_ts": int(row[3]),
+        }
+    except Exception:
+        return None
+
+
+def update_sender_trust(
+    conn: sqlite3.Connection | None,
+    from_addr: str,
+    aligned_domain: str,
+    *,
+    is_clean: bool,
+    link_domains: set[str] | None = None,
+) -> None:
+    """AI の実判定結果に基づいて送信者信頼プロファイルを更新する（悪性1件でも高速パス対象外化）。"""
+    if conn is None or not from_addr or not aligned_domain:
+        return
+    addr_l = from_addr.lower()
+    dom_l = aligned_domain.lower()
+    now_ts = int(time.time())
+    try:
+        existing = get_sender_trust(conn, addr_l, dom_l)
+        if existing is None:
+            clean_c = 1 if is_clean else 0
+            bad_c = 0 if is_clean else 1
+            merged_links = sorted({d.lower() for d in (link_domains or set()) if d})[:60] if is_clean else []
+        else:
+            clean_c = existing["clean_count"] + (1 if is_clean else 0)
+            bad_c = existing["bad_count"] + (0 if is_clean else 1)
+            merged_set = set(existing["known_link_domains"])
+            if is_clean and link_domains:
+                merged_set.update(d.lower() for d in link_domains if d)
+            merged_links = sorted(merged_set)[:60]
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sender_trust
+                (from_addr, aligned_domain, clean_count, bad_count, known_link_domains, last_seen_ts)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (addr_l, dom_l, clean_c, bad_c, json.dumps(merged_links, ensure_ascii=False), now_ts),
         )
     except Exception:
         pass

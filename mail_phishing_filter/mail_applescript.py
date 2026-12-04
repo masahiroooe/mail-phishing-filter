@@ -1,4 +1,4 @@
-"""Mac標準「メール」アプリ連携（AppleScript 実行・差分スキャン状態管理）モジュール。"""
+"""Mac標準「メール」アプリ連携（AppleScript 実行・2段階高速ポーリング・状態管理）モジュール。"""
 
 from __future__ import annotations
 
@@ -39,6 +39,17 @@ on writeUTF8File(posixPath, contentText)
 		error errMsg
 	end try
 end writeUTF8File
+
+on findInboxMailbox(acc)
+	tell application "Mail"
+		repeat with candName in {"INBOX", "Inbox", "受信"}
+			try
+				return mailbox (candName as text) of acc
+			end try
+		end repeat
+	end tell
+	return missing value
+end findInboxMailbox
 '''
 
 LIST_ACCOUNTS_SCRIPT = r'''
@@ -69,6 +80,88 @@ on run argv
 end run
 '''
 
+# Phase A: 1回の osascript 起動で全有効アカウントの最新1通 (id, date received) のみを超軽量確認
+# 並び順 (front/back) をキャッシュ済みのアカウントは message -1 への問い合わせ自体を省略する
+PEEK_ACCOUNTS_SCRIPT = _AS_HELPERS + r'''
+on run argv
+	set frontHints to ""
+	set backHints to ""
+	set timeoutSec to 60
+	if (count of argv) >= 1 then set frontHints to item 1 of argv
+	if (count of argv) >= 2 then set backHints to item 2 of argv
+	if (count of argv) >= 3 then set timeoutSec to (item 3 of argv) as integer
+
+	set outLines to {}
+	with timeout of timeoutSec seconds
+		tell application "Mail"
+			repeat with acc in accounts
+				set isEnabled to true
+				try
+					set isEnabled to enabled of acc
+				end try
+				if isEnabled then
+					set accName to name of acc
+					set accAddrs to ""
+					try
+						set AppleScript's text item delimiters to ","
+						set accAddrs to (email addresses of acc) as text
+						set AppleScript's text item delimiters to ""
+					end try
+
+					set inboxMb to my findInboxMailbox(acc)
+					if inboxMb is missing value then
+						set end of outLines to (accName & tab & accAddrs & tab & "NO_INBOX" & tab & "front" & tab & "" & tab & "")
+					else
+						set token to "|" & accName & "|"
+						set knownOrder to ""
+						if frontHints contains token then
+							set knownOrder to "front"
+						else if backHints contains token then
+							set knownOrder to "back"
+						end if
+
+						try
+							if knownOrder is "front" then
+								set mTop to message 1 of inboxMb
+								set topIso to my formatIsoDate(date received of mTop)
+								set topId to (id of mTop) as text
+								set end of outLines to (accName & tab & accAddrs & tab & "OK" & tab & "front" & tab & topId & tab & topIso)
+							else if knownOrder is "back" then
+								set mTop to message -1 of inboxMb
+								set topIso to my formatIsoDate(date received of mTop)
+								set topId to (id of mTop) as text
+								set end of outLines to (accName & tab & accAddrs & tab & "OK" & tab & "back" & tab & topId & tab & topIso)
+							else
+								set m1 to message 1 of inboxMb
+								set d1 to my formatIsoDate(date received of m1)
+								set id1 to (id of m1) as text
+								set mL to message -1 of inboxMb
+								set dL to my formatIsoDate(date received of mL)
+								set idL to (id of mL) as text
+								if dL > d1 then
+									set end of outLines to (accName & tab & accAddrs & tab & "OK" & tab & "back" & tab & idL & tab & dL)
+								else
+									set end of outLines to (accName & tab & accAddrs & tab & "OK" & tab & "front" & tab & id1 & tab & d1)
+								end if
+							end if
+						on error
+							set end of outLines to (accName & tab & accAddrs & tab & "EMPTY" & tab & "front" & tab & "" & tab & "")
+						end try
+					end if
+				end if
+			end repeat
+		end tell
+	end timeout
+
+	set AppleScript's text item delimiters to linefeed
+	set res to outLines as text
+	set AppleScript's text item delimiters to ""
+	return res
+end run
+'''
+
+# Phase B: 差分が検知されたアカウントのみ対象メールを取得する
+# 巨大添付メール (maxSourceBytes 超) は all headers + content の軽量フォールバックで数MB転送を回避
 DUMP_ACCOUNT_INBOX_SCRIPT = _AS_HELPERS + r'''
 on run argv
 	set targetAccName to item 1 of argv
@@ -78,18 +171,16 @@ on run argv
 	set timeoutSec to (item 5 of argv) as integer
 	set seenIdsWrapped to ""
 	if (count of argv) >= 6 then set seenIdsWrapped to item 6 of argv
+	set knownOrder to ""
+	if (count of argv) >= 7 then set knownOrder to item 7 of argv
+	set maxSourceBytes to 1048576
+	if (count of argv) >= 8 then set maxSourceBytes to (item 8 of argv) as integer
 	set outLines to {}
 
 	with timeout of timeoutSec seconds
 		tell application "Mail"
 			set acc to account targetAccName
-			set inboxMb to missing value
-			repeat with candName in {"INBOX", "Inbox", "受信"}
-				try
-					set inboxMb to mailbox (candName as text) of acc
-					exit repeat
-				end try
-			end repeat
+			set inboxMb to my findInboxMailbox(acc)
 			if inboxMb is missing value then
 				try
 					repeat with mb in mailboxes of acc
@@ -103,13 +194,19 @@ on run argv
 			if inboxMb is missing value then return ""
 
 			set newestAtFront to true
-			try
-				set firstDateIso to my formatIsoDate(date received of message 1 of inboxMb)
-				set lastDateIso to my formatIsoDate(date received of message -1 of inboxMb)
-				if lastDateIso > firstDateIso then set newestAtFront to false
-			on error
-				return ""
-			end try
+			if knownOrder is "front" then
+				set newestAtFront to true
+			else if knownOrder is "back" then
+				set newestAtFront to false
+			else
+				try
+					set firstDateIso to my formatIsoDate(date received of message 1 of inboxMb)
+					set lastDateIso to my formatIsoDate(date received of message -1 of inboxMb)
+					if lastDateIso > firstDateIso then set newestAtFront to false
+				on error
+					return ""
+				end try
+			end if
 
 			set fetchedCount to 0
 			set olderStreak to 0
@@ -131,7 +228,7 @@ on run argv
 						if recvIso < cutoffIso then
 							set shouldTake to false
 							set olderStreak to olderStreak + 1
-							if olderStreak >= 3 then exit repeat
+							if olderStreak >= 2 then exit repeat
 						else
 							set olderStreak to 0
 						end if
@@ -139,7 +236,6 @@ on run argv
 
 					if shouldTake then
 						set mid to (id of m) as text
-						-- 同一秒の既処理メッセージIDは .eml ダンプ自体をスキップ（無駄な負荷・ログをゼロ化）
 						if cutoffIso is not "" and recvIso is cutoffIso and seenIdsWrapped is not "" then
 							if seenIdsWrapped contains ("," & mid & ",") then
 								set shouldTake to false
@@ -151,7 +247,19 @@ on run argv
 						set fetchedCount to fetchedCount + 1
 						set emlName to "msg_" & fetchedCount & "_" & mid & ".eml"
 						set emlPath to outDir & "/" & emlName
-						my writeUTF8File(emlPath, source of m)
+						set useLightweight to false
+						if maxSourceBytes > 0 then
+							try
+								if (message size of m) > maxSourceBytes then set useLightweight to true
+							end try
+						end if
+						if useLightweight then
+							set hdrs to all headers of m
+							set bodyTxt to content of m
+							my writeUTF8File(emlPath, "X-Mail-Filter-Lightweight: 1" & linefeed & hdrs & linefeed & linefeed & bodyTxt)
+						else
+							my writeUTF8File(emlPath, source of m)
+						end if
 						set end of outLines to (targetAccName & tab & mid & tab & recvIso & tab & emlName)
 					end if
 				end try
@@ -169,6 +277,8 @@ end run
 DUMP_SELECTED_SCRIPT = _AS_HELPERS + r'''
 on run argv
 	set outDir to item 1 of argv
+	set maxSourceBytes to 1048576
+	if (count of argv) >= 2 then set maxSourceBytes to (item 2 of argv) as integer
 	set outLines to {}
 	with timeout of 120 seconds
 		tell application "Mail"
@@ -185,7 +295,19 @@ on run argv
 					end try
 					set emlName to "sel_" & idx & "_" & mid & ".eml"
 					set emlPath to outDir & "/" & emlName
-					my writeUTF8File(emlPath, source of m)
+					set useLightweight to false
+					if maxSourceBytes > 0 then
+						try
+							if (message size of m) > maxSourceBytes then set useLightweight to true
+						end try
+					end if
+					if useLightweight then
+						set hdrs to all headers of m
+						set bodyTxt to content of m
+						my writeUTF8File(emlPath, "X-Mail-Filter-Lightweight: 1" & linefeed & hdrs & linefeed & linefeed & bodyTxt)
+					else
+						my writeUTF8File(emlPath, source of m)
+					end if
 					set end of outLines to (accName & tab & mid & tab & recvIso & tab & emlName)
 				end try
 			end repeat
@@ -211,6 +333,8 @@ on run argv
 	set targetAccName to item 1 of argv
 	set searchWindow to (item 2 of argv) as integer
 	set specStr to item 3 of argv
+	set knownOrder to ""
+	if (count of argv) >= 4 then set knownOrder to item 4 of argv
 	if specStr is "" then return ""
 
 	set pairs to my splitText(specStr, ",")
@@ -230,13 +354,7 @@ on run argv
 	with timeout of 180 seconds
 		tell application "Mail"
 			set acc to account targetAccName
-			set inboxMb to missing value
-			repeat with candName in {"INBOX", "Inbox", "受信"}
-				try
-					set inboxMb to mailbox (candName as text) of acc
-					exit repeat
-				end try
-			end repeat
+			set inboxMb to my findInboxMailbox(acc)
 			if inboxMb is missing value then return ""
 
 			set targetJunk to missing value
@@ -253,13 +371,19 @@ on run argv
 			end if
 
 			set newestAtFront to true
-			try
-				set firstDateIso to my formatIsoDate(date received of message 1 of inboxMb)
-				set lastDateIso to my formatIsoDate(date received of message -1 of inboxMb)
-				if lastDateIso > firstDateIso then set newestAtFront to false
-			on error
-				return ""
-			end try
+			if knownOrder is "front" then
+				set newestAtFront to true
+			else if knownOrder is "back" then
+				set newestAtFront to false
+			else
+				try
+					set firstDateIso to my formatIsoDate(date received of message 1 of inboxMb)
+					set lastDateIso to my formatIsoDate(date received of message -1 of inboxMb)
+					if lastDateIso > firstDateIso then set newestAtFront to false
+				on error
+					return ""
+				end try
+			end if
 
 			set matchedMsgs to {}
 			set matchedIds to {}
@@ -354,11 +478,30 @@ def save_scan_state(state: dict[str, Any], state_path: Path = STATE_PATH) -> Non
         pass
 
 
+def update_account_order_hint(
+    state: dict[str, Any], account_name: str, order: str
+) -> bool:
+    """アカウントの並び順キャッシュ（'front' | 'back'）を保存し、次回の message -1 取得を省略する。"""
+    if not account_name or order not in ("front", "back"):
+        return False
+    accounts = state.setdefault("accounts", {})
+    entry = accounts.get(account_name)
+    if not isinstance(entry, dict):
+        entry = {}
+        accounts[account_name] = entry
+    if entry.get("order") == order:
+        return False
+    entry["order"] = order
+    return True
+
+
 def update_account_watermark(
     state: dict[str, Any],
     account_name: str,
     newest_received_iso: str,
     seen_ids_at_newest: list[str] | None = None,
+    *,
+    order: str | None = None,
 ) -> bool:
     """アカウントの最新受信日時と、その同一秒に処理済みのメッセージID一覧を更新する。"""
     if not account_name or not newest_received_iso:
@@ -367,24 +510,32 @@ def update_account_watermark(
     prev_entry = accounts.get(account_name, {})
     prev_iso = prev_entry.get("last_received_iso", "")
     prev_ids = list(prev_entry.get("last_seen_ids", []))
+    prev_order = prev_entry.get("order")
+    effective_order = order if order in ("front", "back") else prev_order
     clean_ids = sorted({str(i) for i in (seen_ids_at_newest or []) if str(i).isdigit()})
 
     if newest_received_iso > prev_iso:
-        accounts[account_name] = {
+        new_entry: dict[str, Any] = {
             "last_received_iso": newest_received_iso,
             "last_seen_ids": clean_ids[-50:],
             "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if effective_order:
+            new_entry["order"] = effective_order
+        accounts[account_name] = new_entry
         return True
 
     if newest_received_iso == prev_iso and clean_ids:
         merged = sorted(set(prev_ids) | set(clean_ids))[-50:]
-        if merged != prev_ids:
-            accounts[account_name] = {
+        if merged != prev_ids or (effective_order and effective_order != prev_order):
+            new_entry = {
                 "last_received_iso": prev_iso,
                 "last_seen_ids": merged,
                 "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
+            if effective_order:
+                new_entry["order"] = effective_order
+            accounts[account_name] = new_entry
             return True
 
     return False
@@ -411,6 +562,56 @@ def list_accounts() -> list[tuple[str, str]]:
         if parts and parts[0]:
             accounts.append((parts[0], parts[1] if len(parts) > 1 else ""))
     return accounts
+
+
+def parse_peek_lines(raw: str) -> list[dict[str, str]]:
+    """PEEK_ACCOUNTS_SCRIPT の出力を安全にパースする。"""
+    rows: list[dict[str, str]] = []
+    for line in raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        acc_name, acc_addrs, status, order, top_id, top_iso = parts[:6]
+        if not acc_name:
+            continue
+        if order not in ("front", "back"):
+            order = "front"
+        if status == "OK" and (not top_id.isdigit() or not _RE_ISO_DATETIME.match(top_iso)):
+            status = "UNKNOWN"
+        rows.append(
+            {
+                "account": acc_name,
+                "addresses": acc_addrs,
+                "status": status,
+                "order": order,
+                "top_id": top_id if top_id.isdigit() else "",
+                "top_iso": top_iso if _RE_ISO_DATETIME.match(top_iso) else "",
+            }
+        )
+    return rows
+
+
+def peek_accounts(
+    state: dict[str, Any] | None = None, timeout: int = 60
+) -> list[dict[str, str]]:
+    """1回の osascript 起動で全有効アカウントの先頭1通だけを超軽量チェックする。"""
+    front_names: list[str] = []
+    back_names: list[str] = []
+    for acc_name, entry in (state or {}).get("accounts", {}).items():
+        if not isinstance(entry, dict) or "|" in acc_name:
+            continue
+        if entry.get("order") == "front":
+            front_names.append(acc_name)
+        elif entry.get("order") == "back":
+            back_names.append(acc_name)
+    front_hints = ("|" + "|".join(front_names) + "|") if front_names else ""
+    back_hints = ("|" + "|".join(back_names) + "|") if back_names else ""
+    raw = run_osascript(
+        PEEK_ACCOUNTS_SCRIPT,
+        [front_hints, back_hints, str(timeout)],
+        timeout=timeout,
+    )
+    return parse_peek_lines(raw)
 
 
 def parse_dump_lines(raw: str, expected_dir: str | Path) -> list[dict[str, str]]:
@@ -449,36 +650,60 @@ def dump_account_inbox(
     out_dir: str,
     timeout: int,
     seen_ids_at_cutoff: list[str] | None = None,
+    *,
+    known_order: str = "",
+    max_source_bytes: int = 1048576,
 ) -> list[dict[str, str]]:
     wrapped_ids = ""
     if seen_ids_at_cutoff:
         clean = [str(i) for i in seen_ids_at_cutoff if str(i).isdigit()]
         if clean:
             wrapped_ids = "," + ",".join(clean) + ","
+    order_arg = known_order if known_order in ("front", "back") else ""
     raw = run_osascript(
         DUMP_ACCOUNT_INBOX_SCRIPT,
-        [account_name, str(limit), cutoff_iso, out_dir, str(timeout), wrapped_ids],
+        [
+            account_name,
+            str(limit),
+            cutoff_iso,
+            out_dir,
+            str(timeout),
+            wrapped_ids,
+            order_arg,
+            str(max(0, int(max_source_bytes))),
+        ],
         timeout=timeout,
     )
     return parse_dump_lines(raw, out_dir)
 
 
-def dump_selected_messages(out_dir: str) -> list[dict[str, str]]:
-    return parse_dump_lines(run_osascript(DUMP_SELECTED_SCRIPT, [out_dir], timeout=120), out_dir)
+def dump_selected_messages(out_dir: str, max_source_bytes: int = 1048576) -> list[dict[str, str]]:
+    return parse_dump_lines(
+        run_osascript(
+            DUMP_SELECTED_SCRIPT,
+            [out_dir, str(max(0, int(max_source_bytes)))],
+            timeout=120,
+        ),
+        out_dir,
+    )
 
 
 def apply_actions_batched(
-    actions_by_account: dict[str, list[tuple[str, str]]], search_window: int
+    actions_by_account: dict[str, list[tuple[str, str]]],
+    search_window: int,
+    order_hints: dict[str, str] | None = None,
 ) -> dict[tuple[str, str], str]:
     """アカウントごとに1回の osascript 起動で複数アクションをまとめて適用する。"""
     status_map: dict[tuple[str, str], str] = {}
+    hints = order_hints or {}
     for acc_name, pairs in actions_by_account.items():
         if not acc_name or not pairs:
             continue
         spec_str = ",".join(f"{mid}:{act}" for mid, act in pairs)
+        known_order = hints.get(acc_name, "")
         raw = run_osascript(
             APPLY_ACCOUNT_ACTIONS_SCRIPT,
-            [acc_name, str(search_window), spec_str],
+            [acc_name, str(search_window), spec_str, known_order],
             timeout=180,
         )
         for line in raw.splitlines():

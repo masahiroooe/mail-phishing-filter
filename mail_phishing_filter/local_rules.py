@@ -30,19 +30,46 @@ def _is_domain_aligned(candidate: str, from_domain: str) -> bool:
     return c == f or f.endswith("." + c) or c.endswith("." + f)
 
 
-def has_aligned_auth(parsed: dict[str, Any]) -> bool:
-    """送信元ドメインと整合する認証（DMARC pass、または From 整合 DKIM pass）を通過しているか判定する。"""
+def get_aligned_auth_domain(parsed: dict[str, Any]) -> str:
+    """送信元ドメインと整合する認証を通過していれば from_domain を返す（未通過なら空文字）。"""
     auth = parsed.get("auth", {})
+    from_domain = (parsed.get("from_domain") or "").strip().lower()
+    if not from_domain:
+        return ""
     if auth.get("spf") == "fail" or auth.get("dmarc") == "fail":
-        return False
+        return ""
     if auth.get("dmarc") == "pass":
-        return True
+        return from_domain
     if auth.get("dkim") == "pass":
-        from_domain = parsed.get("from_domain", "")
         pass_domains = auth.get("dkim_pass_domains") or []
         if any(_is_domain_aligned(d, from_domain) for d in pass_domains):
-            return True
-    return False
+            return from_domain
+    return ""
+
+
+def has_aligned_auth(parsed: dict[str, Any]) -> bool:
+    """送信元ドメインと整合する認証（DMARC pass、または From 整合 DKIM pass）を通過しているか判定する。"""
+    return bool(get_aligned_auth_domain(parsed))
+
+
+def are_links_trusted_for_sender(
+    links: list[dict[str, Any]],
+    from_domain: str,
+    known_link_domains: set[str],
+) -> bool:
+    """全リンクが異常なし＆From整合ドメインまたは過去正規メールで既出のドメインのみか検証する。"""
+    for item in links:
+        if item.get("display_url_mismatch") or item.get("is_punycode"):
+            return False
+        dom = (item.get("domain") or "").strip().lower().lstrip(".")
+        if not dom:
+            continue
+        if _is_domain_aligned(dom, from_domain):
+            continue
+        if any(dom == kd or dom.endswith("." + kd) for kd in known_link_domains if kd):
+            continue
+        return False
+    return True
 
 
 def matches_whitelist(

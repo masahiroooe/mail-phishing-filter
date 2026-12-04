@@ -18,7 +18,8 @@ usage() {
   ./setup.sh install                  Mail.app ルール用スクリプトをコンパイル＆配置
   ./setup.sh enable-auto [秒数]       バックグラウンド定期差分スキャンを有効化（デフォルト300秒＝5分）
   ./setup.sh disable-auto             バックグラウンド定期差分スキャンを無効化
-  ./setup.sh allow <domain>           信頼済みドメインをホワイトリストに追加
+  ./setup.sh allow <domain...>        信頼済みドメインをホワイトリストに追加（複数指定可）
+  ./setup.sh suggest-whitelist [件数] 過去の認証済み正規メール実績からホワイトリスト候補を提案（既定5件以上）
   ./setup.sh stats [日数]             日別の判定実績・直近の迷惑メール振り分け一覧を表示（デフォルト7日）
   ./setup.sh logs [N]                 直近N件（デフォルト20件）の判定ログを表示
   ./setup.sh status                   設定・インストール・自動スキャン状態を確認
@@ -122,26 +123,110 @@ PY
     ;;
 
   allow)
-    domain="${2:-}"
-    if [[ -z "$domain" ]]; then
+    shift
+    if [[ "$#" -lt 1 ]]; then
       echo "エラー: ドメインを指定してください（例: ./setup.sh allow example.co.jp）" >&2
       exit 1
     fi
     /usr/bin/python3 "$PROJECT_DIR/phishing_analyzer.py" --init-config >/dev/null
-    /usr/bin/python3 - "$CONFIG_FILE" "$domain" <<'PY'
-import json, sys
+    /usr/bin/python3 - "$CONFIG_FILE" "$@" <<'PY'
+import json, os, re, sys
 from pathlib import Path
 
+_RE_DOMAIN = re.compile(r"^[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)+$")
 cfg_path = Path(sys.argv[1])
-domain = sys.argv[2].strip().lower().lstrip("@.")
 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 wl = cfg.setdefault("whitelist_domains", [])
-if domain not in wl:
-    wl.append(domain)
+changed = False
+for raw in sys.argv[2:]:
+    domain = raw.strip().lower().lstrip("@.")
+    if not _RE_DOMAIN.match(domain):
+        print(f"スキップ（不正なドメイン形式）: {raw}", file=sys.stderr)
+        continue
+    if domain not in wl:
+        wl.append(domain)
+        changed = True
+        print(f"追加しました: {domain}")
+    else:
+        print(f"すでに登録済みです: {domain}")
+if changed:
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"追加しました: {domain}")
+    os.chmod(cfg_path, 0o600)
+PY
+    ;;
+
+  suggest-whitelist)
+    min_count="${2:-5}"
+    db_file="$CONFIG_DIR/cache.sqlite3"
+    if [[ ! -f "$db_file" ]]; then
+      echo "判定キャッシュDBがまだありません ($db_file)"
+      exit 0
+    fi
+    /usr/bin/python3 - "$db_file" "$CONFIG_FILE" "$min_count" <<'PY'
+import json, re, sqlite3, sys
+from collections import Counter
+from pathlib import Path
+
+_RE_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+# フリーメール／リレードメインは攻撃者もDMARC通過で送信できるため、ドメイン単位のホワイトリスト候補から除外
+_FREEMAIL_EXCLUDE = {
+    "gmail.com", "googlemail.com", "icloud.com", "me.com", "mac.com",
+    "privaterelay.appleid.com", "yahoo.co.jp", "yahoo.com",
+    "outlook.com", "outlook.jp", "hotmail.com", "hotmail.co.jp",
+    "live.com", "live.jp", "proton.me", "protonmail.com",
+}
+db_path = Path(sys.argv[1])
+cfg_path = Path(sys.argv[2])
+min_count = max(1, int(sys.argv[3]))
+
+existing_wl = set()
+if cfg_path.exists():
+    try:
+        existing_wl = {d.strip().lower().lstrip("@.") for d in json.loads(cfg_path.read_text(encoding="utf-8")).get("whitelist_domains", [])}
+    except Exception:
+        pass
+
+conn = sqlite3.connect(str(db_path))
+rows = conn.execute("SELECT result_json FROM verdicts").fetchall()
+conn.close()
+
+ok_counts = Counter()
+bad_domains = set()
+for (rj,) in rows:
+    try:
+        d = json.loads(rj)
+    except Exception:
+        continue
+    frm = _RE_CTRL.sub("", str(d.get("from", ""))).strip().lower()
+    if "@" not in frm:
+        continue
+    dom = frm.rsplit("@", 1)[1].strip()
+    if not dom:
+        continue
+    verd = str(d.get("verdict", "")).lower()
+    if verd in ("phishing", "suspicious"):
+        bad_domains.add(dom)
+        continue
+    auth = d.get("auth") or {}
+    if verd == "legitimate" and float(d.get("confidence", 0.0)) >= 0.95:
+        if auth.get("dmarc") == "pass" or auth.get("dkim") == "pass":
+            ok_counts[dom] += 1
+
+candidates = [
+    (dom, cnt)
+    for dom, cnt in ok_counts.most_common(30)
+    if cnt >= min_count and dom not in bad_domains and dom not in existing_wl and dom not in _FREEMAIL_EXCLUDE
+][:20]
+
+print(f"=== ホワイトリスト候補（認証通過・正規 {min_count} 件以上・詐欺/要確認 0 件） ===")
+if not candidates:
+    print("  （該当候補なし）")
 else:
-    print(f"すでに登録済みです: {domain}")
+    for dom, cnt in candidates:
+        print(f"  {cnt:4d}件  {dom}")
+    top_cmd = " ".join(dom for dom, _ in candidates[:10])
+    print("\n登録したいドメインを選んで以下のように実行してください:")
+    print(f"  ./setup.sh allow {top_cmd}")
 PY
     ;;
 

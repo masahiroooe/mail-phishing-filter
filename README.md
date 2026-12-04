@@ -7,7 +7,12 @@ Mail.app に登録されている全アカウント（IMAP / POP / Gmail / iClou
 ## 主な特徴
 
 - **なりすまし矛盾を自動検知**: 表示名・本文の企業名と、実際の送信元ドメイン・`Return-Path`・リンク先ドメインの矛盾を抽出して Gemini に判定させます。
-- **バッチ一括判定＆自動リトライ**: 複数メールをまとめて1リクエスト（デフォルト10通/リクエスト）で判定し、HTTP 429/503 時は自動待機してリトライします。
+- **Mail.app を重くしない非同期＆2段階高速スキャン**:
+  - Mail.app 受信ルール（`PhishingFilter.scpt`）は対象アカウント名だけを取得してバックグラウンドへ非同期引き継ぎするため、**受信時の UI ブロックは約 0.05 秒**で完了します。
+  - 定期スキャンは **1回の `osascript` で全アカウントの先頭1通だけを超軽量確認**し、新着のないアカウントは即スキップします（1MB超の巨大添付メールはヘッダー＋本文のみ軽量取得）。
+- **安全ガード付き常連送信者高速パス＆ホワイトリスト提案**:
+  - 過去30日に認証整合ありで連続3通以上正規判定（確信度 ≥ 0.95・詐欺/要確認 0件）の送信者で、かつ今回も **認証整合・異常なし・添付なし・既知ドメインリンクのみ** の場合は Gemini API をスキップして 1ms で通過します（未知リンク・添付・認証異常が1つでもあれば必ず AI へ回します）。
+- **バッチ一括判定＆自動リトライ**: 複数メールをまとめて1リクエスト（デフォルト10通/リクエスト・Keep-Alive＋コンパクトJSON）で判定し、HTTP 429/503 時は自動待機してリトライします。
 - **プライバシー配慮**: Gemini Interactions API を `store=False` で呼び出すため、APIサーバーに履歴を保持しません。APIキーは macOS キーチェーンに保管し、設定・ログ・キャッシュは `~/.config/mail-phishing-filter/` に分離保存します。
 - **誤判定防止＆大量送信・無意味スパム対策**:
   - 単位時間内に同一メールアドレスから大量送信された場合は **Gemini API を使わず無条件で迷惑メール分類**（デフォルト：10分間に8通以上）
@@ -73,7 +78,8 @@ python3 scan_inbox.py --apply
 - 判定ログの確認: `./setup.sh logs 20`
 - バックグラウンド定期差分スキャン有効化（5分おき・Mail.app起動中のみ）: `./setup.sh enable-auto 300`
 - バックグラウンド定期差分スキャン無効化: `./setup.sh disable-auto`
-- 信頼済みドメイン追加: `./setup.sh allow example.co.jp`
+- 信頼済みドメイン追加（複数指定可）: `./setup.sh allow example.co.jp example.com`
+- 過去実績からホワイトリスト候補を提案: `./setup.sh suggest-whitelist 5`
 - 設定ファイル: `~/.config/mail-phishing-filter/config.json`
   - `model`: デフォルト `gemini-3.5-flash-lite`（さらに精度重視なら `gemini-4-hydrogen` に変更可能）
   - `junk_confidence_threshold`: 迷惑メール移動のしきい値（デフォルト `0.85`）
@@ -81,6 +87,8 @@ python3 scan_inbox.py --apply
   - `notify_on_junk`: 迷惑メール移動時に macOS 通知を表示（デフォルト `true`）
   - `log_level`: 履歴ログ水準（デフォルト `"warn"`＝迷惑メール・要確認・エラーのみ保存、`"all"` で安全メールも記録）
   - `history_max_entries`: `history.jsonl` の最大保持件数（デフォルト `1000` 件で古い履歴を自動削除）
+  - `trusted_sender_fastpass_enabled`: 安全ガード付き認証済み常連送信者の高速パス（デフォルト `true`）
+  - `max_source_bytes`: 巨大添付メールの軽量取得フォールバックしきい値（デフォルト `1048576`＝1MB）
   - `batch_size`: 1リクエストにまとめる最大通数（デフォルト `10`）
   - `flood_window_seconds` / `flood_threshold`: 同一送信元の大量送信しきい値（デフォルト `600` 秒 / `8` 通）
   - `content_flood_window_seconds` / `content_flood_threshold`: 異アドレス同一内容のしきい値（デフォルト `3600` 秒 / `3` 通）

@@ -1,19 +1,24 @@
--- Mac標準「メール」アプリ（Mail.app）用 AIフィッシング自動振り分けスクリプト（バッチ判定・POP救済・通知対応）
+-- Mac標準「メール」アプリ（Mail.app）用 AIフィッシング自動振り分けスクリプト（非同期キック・UI非ブロック版）
 -- 配置先: ~/Library/Application Scripts/com.apple.mail/PhishingFilter.scpt
 --
 -- メール.app の「設定 > ルール」で以下のように登録して使用します:
 --   条件: 「すべてのメッセージ」
 --   操作: 「AppleScriptを実行」→「PhishingFilter」
+--
+-- 設計方針:
+--   受信ルールは Mail.app のメインスレッド上で同期実行されるため、ここで Gemini API 通信を
+--   待つと Mail.app の操作が重くなります。本スクリプトは対象アカウント名だけを取得して
+--   `scan_inbox.py` をバックグラウンド非同期起動し、約 0.05 秒以内に即終了します。
+--   IMAP / POP（-1719 参照失効を含む）を単一パイプラインに統合し、二重解析も防止します。
 
 -- ※ `./setup.sh install` 実行時に __PROJECT_DIR__ が現在の配置パスへ自動展開されます
-property analyzerScriptPath : "__PROJECT_DIR__/phishing_analyzer.py"
 property scanInboxScriptPath : "__PROJECT_DIR__/scan_inbox.py"
 property pythonBinaryPath : "__PROJECT_DIR__/.venv/bin/python3"
 property fallbackPythonPath : "/usr/bin/python3"
 
 using terms from application "Mail"
 	on perform mail action with messages caughtMessages for rule catchingRule
-		my processMessages(caughtMessages)
+		my triggerAsyncScan(caughtMessages)
 	end perform mail action with messages
 end using terms from
 
@@ -26,185 +31,66 @@ on run
 			return
 		end if
 	end tell
-	my processMessages(selectedMsgs)
+	my runSelectedScan()
 end run
 
-on processMessages(msgList)
+on triggerAsyncScan(msgList)
 	if (count of msgList) is 0 then return
-	set pyBin to my resolvePythonBinary()
-	set targetMsgs to {}
-	set tmpPaths to {}
-	set hadPopRace to false
 
-	-- 1) 対象メールの生ソースをユーザー専用プライベート一時ディレクトリへ書き出し（同時受信の複数通を1リクエストにまとめる）
-	set tmpBase to POSIX path of (path to temporary items from user domain)
-	if tmpBase does not end with "/" then set tmpBase to tmpBase & "/"
+	set detectedAccounts to {}
+	set hadUnknownOrPop to false
+	set actionableCount to 0
 
-	repeat with eachMsg in msgList
-		try
-			set shouldSkip to false
-			tell application "Mail"
-				try
-					set mbName to name of mailbox of eachMsg
-					if mbName is in {"Junk", "Spam", "迷惑メール", "Trash", "ゴミ箱"} then
-						set shouldSkip to true
-					end if
-				end try
-				if not shouldSkip then
-					set rawSource to source of eachMsg
-				end if
-			end tell
-
-			if not shouldSkip then
-				set tmpPath to tmpBase & "mail_phishing_" & (do shell script "/usr/bin/uuidgen") & ".eml"
-				my writeUTF8File(tmpPath, rawSource)
-				set end of targetMsgs to eachMsg
-				set end of tmpPaths to tmpPath
-			end if
-		on error errMsg number errNum
-			if errNum is -1719 or errNum is -1728 or (errMsg contains "Incoming POP Messages") then
-				-- POP受信直後の参照失効（Apple Mail既知挙動）→ 後段で差分スキャンを非同期キックして救済
-				set hadPopRace to true
-			else
-				my logError("Dump error (" & errNum & "): " & errMsg)
-			end if
-		end try
-	end repeat
-
-	-- 2) 取得できたメールを --batch で一括判定＆振り分け
-	set movedJunkCount to 0
-	set firstJunkReason to ""
-
-	if (count of targetMsgs) > 0 then
-		set argsStr to ""
-		repeat with p in tmpPaths
-			set argsStr to argsStr & " " & quoted form of (p as text)
-		end repeat
-
-		try
-			set cmd to quoted form of pyBin & " " & quoted form of analyzerScriptPath & " --batch" & argsStr
-			set outputText to do shell script cmd
-			set resultLines to paragraphs of outputText
-
-			set lineCount to count of resultLines
-			set msgCount to count of targetMsgs
-			repeat with i from 1 to msgCount
-				if i <= lineCount then
-					try
-						set parts to my splitByPipe(item i of resultLines)
-						if (count of parts) >= 1 then
-							set actionCode to item 1 of parts
-							set theMsg to item i of targetMsgs
-							tell application "Mail"
-								if actionCode is "JUNK" then
-									set junk mail status of theMsg to true
-									set targetJunk to my findJunkMailboxForMessage(theMsg)
-									if targetJunk is not missing value then
-										move theMsg to targetJunk
-									end if
-									set movedJunkCount to movedJunkCount + 1
-									if firstJunkReason is "" and (count of parts) >= 5 then
-										set firstJunkReason to item 5 of parts
-									end if
-								else if actionCode is "SUSPICIOUS" then
-									set background color of theMsg to orange
-								end if
-							end tell
-						end if
-					on error errMsg number errNum
-						my logError("Route error (" & errNum & "): " & errMsg)
-					end try
-				end if
-			end repeat
-		on error errMsg number errNum
-			my logError("Batch evaluate error (" & errNum & "): " & errMsg)
-		end try
-
-		-- 3) 一時ファイルを1回のコマンドで一括削除
-		try
-			do shell script "/bin/rm -f" & argsStr
-		end try
-	end if
-
-	if movedJunkCount > 0 then
-		try
-			set noteText to (movedJunkCount as text) & "通を迷惑メールへ移動しました"
-			if firstJunkReason is not "" then
-				set noteText to noteText & "（" & firstJunkReason & "）"
-			end if
-			display notification noteText with title "AIフィッシング自動振り分け"
-		end try
-	end if
-
-	-- 4) POP参照失効が発生した場合、標準入出力を閉じて非同期に差分スキャンを救済実行する
-	if hadPopRace then
-		try
-			set rescueCmd to "(sleep 3; " & quoted form of pyBin & " " & quoted form of scanInboxScriptPath & " --apply --if-mail-running --quiet --limit 15) </dev/null >/dev/null 2>&1 &"
-			do shell script rescueCmd
-		on error errMsg number errNum
-			my logError("POP rescue error (" & errNum & "): " & errMsg)
-		end try
-	end if
-end processMessages
-
-on findJunkMailboxForMessage(theMsg)
 	tell application "Mail"
-		try
-			set srcMailbox to mailbox of theMsg
-			set srcAccount to account of srcMailbox
-
-			repeat with jName in {"Junk", "Spam", "迷惑メール", "[Gmail]/迷惑メール", "[Gmail]/Spam", "Bulk Mail", "Junk E-mail"}
-				try
-					return mailbox (jName as text) of srcAccount
-				end try
-			end repeat
-
-			set accMailboxes to mailboxes of srcAccount
-			repeat with mb in accMailboxes
-				set n to name of mb
-				if n is in {"Junk", "Spam", "迷惑メール", "Bulk Mail", "Junk E-mail"} then
-					return mb
+		repeat with eachMsg in msgList
+			try
+				set mb to mailbox of eachMsg
+				set mbName to name of mb
+				if mbName is not in {"Junk", "Spam", "迷惑メール", "Trash", "ゴミ箱"} then
+					set actionableCount to actionableCount + 1
+					set accName to name of account of mb
+					if accName is not "" and accName is not in detectedAccounts then
+						set end of detectedAccounts to accName
+					end if
 				end if
-			end repeat
-		end try
-
-		try
-			return junk mailbox
-		end try
+			on error errMsg number errNum
+				-- POP受信直後の参照失効 (-1719/-1728) 等は全体差分スキャンで確実に救済
+				set hadUnknownOrPop to true
+				set actionableCount to actionableCount + 1
+			end try
+		end repeat
 	end tell
-	return missing value
-end findJunkMailboxForMessage
 
-on resolvePythonBinary()
+	if actionableCount is 0 then return
+
+	set accArg to ""
+	if (not hadUnknownOrPop) and ((count of detectedAccounts) is 1) then
+		set onlyAcc to item 1 of detectedAccounts
+		-- 改行・制御文字を含まない通常のアカウント名のみ絞り込み指定
+		if onlyAcc does not contain linefeed and onlyAcc does not contain return then
+			set accArg to " --account " & quoted form of onlyAcc
+		end if
+	end if
+
+	-- Mail.app が受信処理（POPのINBOX移動等）を完了できるよう 2 秒だけ待ってから非同期実行
+	-- シェル側で Python バイナリを解決することで余計な同期 `do shell script` を 0 回に削減
+	set bgCmd to "(sleep 2; if [ -x " & quoted form of pythonBinaryPath & " ]; then PY=" & quoted form of pythonBinaryPath & "; else PY=" & quoted form of fallbackPythonPath & "; fi; \"$PY\" " & quoted form of scanInboxScriptPath & " --apply --if-mail-running --quiet --on-arrival --limit 15" & accArg & ") </dev/null >/dev/null 2>&1 &"
 	try
-		do shell script "test -x " & quoted form of pythonBinaryPath
-		return pythonBinaryPath
-	on error
-		return fallbackPythonPath
+		do shell script bgCmd
+	on error errMsg number errNum
+		my logError("Async trigger error (" & errNum & "): " & errMsg)
 	end try
-end resolvePythonBinary
+end triggerAsyncScan
 
-on writeUTF8File(posixPath, contentText)
-	set fileRef to open for access (POSIX file posixPath) with write permission
+on runSelectedScan()
+	set bgCmd to "(if [ -x " & quoted form of pythonBinaryPath & " ]; then PY=" & quoted form of pythonBinaryPath & "; else PY=" & quoted form of fallbackPythonPath & "; fi; \"$PY\" " & quoted form of scanInboxScriptPath & " --selected --apply --quiet) </dev/null >/dev/null 2>&1 &"
 	try
-		set eof of fileRef to 0
-		write contentText to fileRef as «class utf8»
-		close access fileRef
-	on error errMsg
-		try
-			close access fileRef
-		end try
-		error errMsg
+		do shell script bgCmd
+		display notification "選択中のメールをバックグラウンドで判定しています" with title "AIフィッシング判定"
+	on error errMsg number errNum
+		my logError("Selected scan error (" & errNum & "): " & errMsg)
 	end try
-end writeUTF8File
-
-on splitByPipe(inputText)
-	set oldTIDs to AppleScript's text item delimiters
-	set AppleScript's text item delimiters to "|"
-	set itemsList to text items of inputText
-	set AppleScript's text item delimiters to oldTIDs
-	return itemsList
-end splitByPipe
+end runSelectedScan
 
 on logError(msgText)
 	try

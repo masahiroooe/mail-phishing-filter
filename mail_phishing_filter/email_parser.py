@@ -211,7 +211,27 @@ def _extract_trusted_timestamp(msg: email.message.Message, date_header: str) -> 
 
 def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
     """生のRFC 2822メールデータを解析し、判定用の特徴量辞書を返す。"""
-    msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    is_lightweight = raw_bytes.startswith(b"X-Mail-Filter-Lightweight: 1\n") or raw_bytes.startswith(
+        b"X-Mail-Filter-Lightweight: 1\r\n"
+    )
+    lightweight_body = ""
+    if is_lightweight:
+        # 巨大添付メールの軽量取得フォールバック：ヘッダー部はそのまま解析し、
+        # 空行以降（Mail.app の content of m）を直接テキスト本文として扱う
+        sep_idx = raw_bytes.find(b"\n\n")
+        sep_len = 2
+        crlf_idx = raw_bytes.find(b"\r\n\r\n")
+        if crlf_idx != -1 and (sep_idx == -1 or crlf_idx < sep_idx):
+            sep_idx = crlf_idx
+            sep_len = 4
+        if sep_idx != -1:
+            header_bytes = raw_bytes[:sep_idx] + b"\n\n"
+            lightweight_body = raw_bytes[sep_idx + sep_len :].decode("utf-8", errors="replace")
+            msg = email.message_from_bytes(header_bytes, policy=email.policy.default)
+        else:
+            msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    else:
+        msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
 
     from_raw = _safe_decode_header(msg.get("From", ""))
     from_name, from_addr = email.utils.parseaddr(from_raw)
@@ -252,21 +272,24 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
     html_parts: list[str] = []
     attachments: list[str] = []
 
-    parts = msg.walk() if msg.is_multipart() else [msg]
-    for part in parts:
-        if msg.is_multipart():
-            disp = (part.get_content_disposition() or "").lower()
-            filename = part.get_filename()
-            if disp == "attachment" or filename:
-                attachments.append(_safe_decode_header(filename or "unnamed"))
-                continue
-        ctype = part.get_content_type()
-        if ctype == "text/plain":
-            plain_parts.append(_decode_part_payload(part))
-        elif ctype == "text/html":
-            html_parts.append(_decode_part_payload(part))
-        elif not msg.is_multipart():
-            plain_parts.append(_decode_part_payload(part))
+    if is_lightweight and lightweight_body:
+        plain_parts.append(lightweight_body)
+    else:
+        parts = msg.walk() if msg.is_multipart() else [msg]
+        for part in parts:
+            if msg.is_multipart():
+                disp = (part.get_content_disposition() or "").lower()
+                filename = part.get_filename()
+                if disp == "attachment" or filename:
+                    attachments.append(_safe_decode_header(filename or "unnamed"))
+                    continue
+            ctype = part.get_content_type()
+            if ctype == "text/plain":
+                plain_parts.append(_decode_part_payload(part))
+            elif ctype == "text/html":
+                html_parts.append(_decode_part_payload(part))
+            elif not msg.is_multipart():
+                plain_parts.append(_decode_part_payload(part))
 
     links: list[dict[str, str]] = []
     html_text = ""
