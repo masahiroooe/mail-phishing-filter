@@ -46,7 +46,7 @@ on triggerAsyncScan(msgList)
 			try
 				set mb to mailbox of eachMsg
 				set mbName to name of mb
-				if mbName is not in {"Junk", "Spam", "迷惑メール", "Trash", "ゴミ箱"} then
+				if mbName is not in {"Junk", "Spam", "迷惑メール", "Trash", "ゴミ箱", "AI隔離"} then
 					set actionableCount to actionableCount + 1
 					set accName to name of account of mb
 					if accName is not "" and accName is not in detectedAccounts then

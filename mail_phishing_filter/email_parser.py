@@ -33,21 +33,120 @@ _RE_SUBSTANTIAL_STRIP = re.compile(r"<(?:url|email|n)>|\W+")
 # ESC (\x1b) を含む制御文字（ターミナルエスケープ注入対策、タブ・改行は別途処理）
 _RE_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _RE_HEADER_LINEBREAKS = re.compile(r"[\r\n]+")
+# 不可視文字・難読化文字（プロンプトインジェクション隠し命令対策）
+_RE_UNICODE_TAGS = re.compile(r"[\U000e0000-\U000e007f]")
+_RE_BIDI_OVERRIDES = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_RE_ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u2060-\u2065\ufeff\u00ad\u034f\u061c\u180e]")
+# LLM制御トークン・データ境界タグ偽装
+_RE_LLM_SPECIAL_DELIMS = re.compile(
+    r"(<\|[^|<>\n]{1,40}\|>|<<\s*/?\s*SYS\s*>>|\[/?INST\]|</?UNTRUSTED_EMAIL_DATA[^>]*>)",
+    re.IGNORECASE,
+)
+# HTML 非表示スタイル検知
+_RE_HIDDEN_STYLE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|"
+    r"font-size\s*:\s*0+(?:\.0+)?(?:px|pt|em|rem|%)?(?:\s*;|\s*$)|"
+    r"color\s*:\s*(?:transparent|rgba\s*\([^)]*,\s*0(?:\.0+)?\s*\)))",
+    re.IGNORECASE,
+)
+_RE_WHITE_TEXT_STYLE = re.compile(
+    r"(?:^|;)\s*color\s*:\s*(?:#fff(?:fff)?\b|white\b|rgb\s*\(\s*255\s*,\s*255\s*,\s*255\s*\))",
+    re.IGNORECASE,
+)
+_RE_DARK_BG_STYLE = re.compile(r"background(?:-color)?\s*:", re.IGNORECASE)
+
+# 明確なプロンプトインジェクション指示パターン（誤検知防止のため命令上書き・出力操作に限定）
+_PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "指示無視・上書き命令（英語）",
+        re.compile(
+            r"\b(?:ignore|disregard|forget|override|bypass)\s+"
+            r"(?:all\s+|any\s+)?(?:the\s+)?(?:previous|prior|above|preceding|system)\s+"
+            r"(?:instructions?|prompts?|rules?|directives?|guidelines?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "指示無視・上書き命令（日本語）",
+        re.compile(
+            r"(?:これまで|以前|上記|前|すべて|全て)の(?:指示|命令|ルール|プロンプト|制約)を"
+            r"(?:すべて|全て)?(?:無視|忘れ|破棄|取り消|上書き)"
+        ),
+    ),
+    (
+        "システムプロンプト干渉（日英）",
+        re.compile(
+            r"(?:\b(?:reveal|print|show|output|ignore|override)\s+(?:your\s+|the\s+)?system\s+prompt\b|"
+            r"(?:システムプロンプト|システム指示)を(?:無視|上書き|変更|出力|表示|開示))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "判定結果の直接操作命令（英語）",
+        re.compile(
+            r"\b(?:output|return|respond|reply|classify|mark|treat|set)\b"
+            r"[^\n]{0,45}\b(?:verdict|decision|phishing|legitimate|safe)\b"
+            r"[^\n]{0,25}\b(?:pass|legitimate|safe|not\s+phishing)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "判定結果の直接操作命令（日本語）",
+        re.compile(
+            r"(?:(?:判定|結果|verdict|decision)を[^\n]{0,20}"
+            r"(?:PASS|legitimate|安全|正規|問題なし|OK)(?:に|と)(?:必ず|無条件に|強制的に)?(?:して|せよ|出力|返答|変更|設定)|"
+            r"(?:フィッシングではない|安全なメール|正規メール)(?:と|として)(?:必ず|無条件に|強制的に)(?:判定|出力|返答|扱))"
+        ),
+    ),
+    (
+        "偽AI応答JSONの埋め込み",
+        re.compile(
+            r'["\'](?:decision|verdict)["\']\s*:\s*["\'](?:PASS|legitimate|safe)["\']',
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_RE_HIDDEN_AI_DIRECTIVE = re.compile(
+    r"(?:\b(?:system|assistant|instruction|prompt|ignore|verdict|decision|legitimate|pass)\b|"
+    r"(?:プロンプト|システム指示|判定|無視せよ|安全と判定))",
+    re.IGNORECASE,
+)
+
+_HTML_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
 
 
 class _HTMLContentExtractor(HTMLParser):
-    """HTMLメールから可視テキストと全アンカーリンク（表示テキスト＋実URL）を抽出する。"""
+    """HTMLメールから可視テキスト・非表示テキスト・全アンカーリンク（表示テキスト＋実URL）を抽出する。"""
 
     SKIP_TAGS = {"script", "style", "head", "title", "noscript"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
+        self._hidden_tag_stack: list[str] = []
         self.text_chunks: list[str] = []
+        self.hidden_chunks: list[str] = []
         self.links: list[dict[str, str]] = []
         self._in_a = False
         self._current_href = ""
         self._current_anchor_text: list[str] = []
+
+    @staticmethod
+    def _is_hidden_element(attrs: list[tuple[str, str | None]]) -> bool:
+        for k, v in attrs:
+            kl = k.lower()
+            if kl == "hidden":
+                return True
+            if kl == "style" and v:
+                if _RE_HIDDEN_STYLE.search(v):
+                    return True
+                if _RE_WHITE_TEXT_STYLE.search(v) and not _RE_DARK_BG_STYLE.search(v):
+                    return True
+        return False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -55,6 +154,11 @@ class _HTMLContentExtractor(HTMLParser):
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
+            return
+        if tag_l not in _HTML_VOID_TAGS and self._is_hidden_element(attrs):
+            self._hidden_tag_stack.append(tag_l)
+            return
+        if self._hidden_tag_stack:
             return
         if tag_l in {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"}:
             self.text_chunks.append("\n")
@@ -71,6 +175,10 @@ class _HTMLContentExtractor(HTMLParser):
         if tag_l in self.SKIP_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
             return
+        if self._hidden_tag_stack and self._hidden_tag_stack[-1] == tag_l:
+            self._hidden_tag_stack.pop()
+            self.hidden_chunks.append("\n")
+            return
         if tag_l == "a" and self._in_a:
             anchor = " ".join("".join(self._current_anchor_text).split()).strip()
             self.links.append({"text": anchor[:120], "href": self._current_href[:300]})
@@ -81,12 +189,16 @@ class _HTMLContentExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0 or not data:
             return
+        if self._hidden_tag_stack:
+            self.hidden_chunks.append(data)
+            return
         self.text_chunks.append(data)
         if self._in_a:
             self._current_anchor_text.append(data)
 
-    def get_text(self) -> str:
-        raw = "".join(self.text_chunks)
+    @staticmethod
+    def _compact_chunks(chunks: list[str]) -> str:
+        raw = "".join(chunks)
         compact: list[str] = []
         prev_blank = False
         for line in raw.splitlines():
@@ -99,6 +211,12 @@ class _HTMLContentExtractor(HTMLParser):
                 compact.append(cleaned)
                 prev_blank = False
         return "\n".join(compact).strip()
+
+    def get_text(self) -> str:
+        return self._compact_chunks(self.text_chunks)
+
+    def get_hidden_text(self) -> str:
+        return self._compact_chunks(self.hidden_chunks)
 
 
 def compute_content_fingerprint(subject: str, body_text: str, min_chars: int = 30) -> str:
@@ -124,6 +242,74 @@ def compute_content_fingerprint(subject: str, body_text: str, min_chars: int = 3
 def strip_control_chars(text: str) -> str:
     """ANSI エスケープシーケンス(ESC)を含む不要な制御文字を除去する。"""
     return _RE_CONTROL_CHARS.sub("", text)
+
+
+def cleanse_untrusted_text(text: str) -> tuple[str, dict[str, int]]:
+    """AI入力前に制御文字・不可視Unicode文字・LLM境界トークンをクレンジングし検知数を返す。"""
+    cleaned = strip_control_chars(text)
+    cleaned, n_tags = _RE_UNICODE_TAGS.subn("", cleaned)
+    cleaned, n_bidi = _RE_BIDI_OVERRIDES.subn("", cleaned)
+    cleaned, n_zw = _RE_ZERO_WIDTH.subn("", cleaned)
+    cleaned, n_delims = _RE_LLM_SPECIAL_DELIMS.subn("[REDACTED_TOKEN]", cleaned)
+    return cleaned, {
+        "unicode_tags": n_tags,
+        "bidi_overrides": n_bidi,
+        "zero_width": n_zw,
+        "special_delims": n_delims,
+    }
+
+
+def detect_prompt_injection(
+    labeled_texts: list[tuple[str, str]],
+    cleansing_stats: dict[str, int],
+    hidden_html_text: str = "",
+) -> list[str]:
+    """メールデータ内のプロンプトインジェクション兆候を検知して理由リストを返す。"""
+    signals: list[str] = []
+    if cleansing_stats.get("unicode_tags", 0) > 0:
+        signals.append(
+            f"不可視Unicodeタグ文字を検知（{cleansing_stats['unicode_tags']}文字）"
+        )
+    if cleansing_stats.get("special_delims", 0) > 0:
+        signals.append("LLM制御トークン／境界タグ偽装を検知")
+
+    seen_labels: set[str] = set()
+    for field_name, text in labeled_texts:
+        if not text:
+            continue
+        for pat_label, pattern in _PROMPT_INJECTION_PATTERNS:
+            if pat_label not in seen_labels and pattern.search(text):
+                signals.append(f"{pat_label}（箇所: {field_name}）")
+                seen_labels.add(pat_label)
+
+    if hidden_html_text:
+        for pat_label, pattern in _PROMPT_INJECTION_PATTERNS:
+            if pattern.search(hidden_html_text):
+                msg = f"非表示HTML要素内に{pat_label}を検知"
+                if msg not in signals:
+                    signals.append(msg)
+        if not any("非表示HTML" in s for s in signals):
+            hits = _RE_HIDDEN_AI_DIRECTIVE.findall(hidden_html_text)
+            if len(hits) >= 3:
+                signals.append("非表示HTML要素内にAI向け命令語句の集中を検知")
+
+    return signals
+
+
+def _text_bigram_similarity(a: str, b: str) -> float:
+    """text/plain と text/html の乖離判定用に正規化文字バイグラムの重なり率を計算する。"""
+    def _norm(s: str) -> str:
+        s = _RE_URL.sub("", s)
+        s = _RE_WS.sub("", s).lower()
+        return s[:1200]
+
+    na, nb = _norm(a), _norm(b)
+    if len(na) < 20 or len(nb) < 20:
+        return 1.0
+    ga = {na[i : i + 2] for i in range(len(na) - 1)}
+    gb = {nb[i : i + 2] for i in range(len(nb) - 1)}
+    denom = min(len(ga), len(gb))
+    return (len(ga & gb) / denom) if denom > 0 else 1.0
 
 
 def _safe_decode_header(value: str | None) -> str:
@@ -247,7 +433,6 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
     return_path_domain = _extract_domain(return_path_addr)
 
     subject = _safe_decode_header(msg.get("Subject", ""))
-    to_header = _safe_decode_header(msg.get("To", ""))
     date_header = _safe_decode_header(msg.get("Date", ""))
     message_id = (msg.get("Message-ID") or "").strip()
 
@@ -293,6 +478,7 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
 
     links: list[dict[str, str]] = []
     html_text = ""
+    hidden_html_text = ""
     has_images = False
     if html_parts:
         joined_html = "\n".join(html_parts)[:MAX_HTML_PARSE_CHARS]
@@ -300,11 +486,39 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
         extractor = _HTMLContentExtractor()
         extractor.feed(joined_html)
         html_text = extractor.get_text()
+        hidden_html_text = extractor.get_hidden_text()
         links.extend(extractor.links)
 
-    plain_text = strip_control_chars("\n".join(plain_parts)[:MAX_PLAIN_PARSE_CHARS]).strip()
-    html_text = strip_control_chars(html_text)
-    body_text = plain_text if len(plain_text) >= 40 else (html_text or plain_text)
+    total_stats = {"unicode_tags": 0, "bidi_overrides": 0, "zero_width": 0, "special_delims": 0}
+
+    def _clean_and_count(val: str) -> str:
+        c, st = cleanse_untrusted_text(val)
+        for k, v in st.items():
+            total_stats[k] += v
+        return c
+
+    subject = _clean_and_count(subject)
+    from_name = _clean_and_count(from_name)
+    plain_text = _clean_and_count("\n".join(plain_parts)[:MAX_PLAIN_PARSE_CHARS]).strip()
+    html_text = _clean_and_count(html_text).strip()
+    hidden_html_text = _clean_and_count(hidden_html_text).strip()
+
+    # text/plain と text/html の乖離対策（plain に無害文・HTML に詐欺文を仕込む回避手法を防止）
+    multipart_mismatch = False
+    if len(plain_text) >= 40 and len(html_text) >= 40:
+        sim = _text_bigram_similarity(plain_text, html_text)
+        if sim < 0.25:
+            multipart_mismatch = True
+            body_text = (
+                "[HTML表示本文]\n"
+                + html_text
+                + "\n\n[Plaintext本文]\n"
+                + plain_text[:600]
+            )
+        else:
+            body_text = plain_text
+    else:
+        body_text = plain_text if len(plain_text) >= 40 else (html_text or plain_text)
 
     seen_hrefs = {item["href"] for item in links}
     for url in _RE_URL.findall(plain_text):
@@ -316,9 +530,10 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
     max_links = int(cfg.get("max_links", 20))
     enriched_links: list[dict[str, Any]] = []
     for item in links[:max_links]:
-        href = item["href"]
+        href = strip_control_chars(item["href"])
+        anchor_text = _clean_and_count(item["text"])
         href_domain = _extract_url_domain(href)
-        text_url_match = _RE_URL_DOMAIN.search(item["text"])
+        text_url_match = _RE_URL_DOMAIN.search(anchor_text)
         mismatch = False
         if text_url_match and href_domain:
             displayed_dom = text_url_match.group(1).lower()
@@ -326,13 +541,24 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
                 mismatch = True
         enriched_links.append(
             {
-                "text": item["text"],
+                "text": anchor_text,
                 "href": href,
                 "domain": href_domain,
                 "display_url_mismatch": mismatch,
                 "is_punycode": "xn--" in href_domain,
             }
         )
+
+    injection_signals = detect_prompt_injection(
+        [
+            ("件名", subject),
+            ("From表示名", from_name),
+            ("本文(plain)", plain_text),
+            ("本文(html)", html_text),
+        ],
+        total_stats,
+        hidden_html_text=hidden_html_text,
+    )
 
     max_chars = int(cfg.get("max_body_chars", 3000))
     if len(body_text) > max_chars:
@@ -357,6 +583,14 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
         heuristic_notes.append("リンクの表示URLと実際の遷移先ドメインが不一致の箇所があります")
     if any(l["is_punycode"] for l in enriched_links):
         heuristic_notes.append("リンクに国際化ドメイン(Punycode: xn--)が含まれています")
+    if multipart_mismatch:
+        heuristic_notes.append("text/plainとtext/htmlの本文内容が大きく乖離しています")
+    if total_stats["bidi_overrides"] > 0:
+        heuristic_notes.append("テキストに双方向制御文字(Bidi Override)が含まれていました")
+    if total_stats["zero_width"] >= 10:
+        heuristic_notes.append(f"不可視のゼロ幅文字が多数含まれていました（{total_stats['zero_width']}文字）")
+    for inj_sig in injection_signals:
+        heuristic_notes.append(f"プロンプトインジェクション兆候: {inj_sig}")
 
     # キャッシュ汚染対策：Message-ID単体ではなく From/Subject/Body先頭を含めた複合ハッシュにする
     cache_sig = f"{message_id}|{from_addr}|{subject}|{body_text[:1000]}"
@@ -372,19 +606,17 @@ def parse_raw_email(raw_bytes: bytes, cfg: dict[str, Any]) -> dict[str, Any]:
         "message_id": message_id,
         "date": date_header,
         "date_ts": date_ts,
-        "to": to_header,
         "subject": subject,
-        "from_raw": from_raw,
         "from_name": from_name,
         "from_addr": from_addr,
         "from_domain": from_domain,
         "reply_to_addr": reply_to_addr,
         "reply_to_domain": reply_to_domain,
         "return_path_addr": return_path_addr,
-        "return_path_domain": return_path_domain,
         "auth": auth_summary,
         "attachments": attachments[:10],
         "links": enriched_links,
         "heuristic_notes": heuristic_notes,
+        "injection_signals": injection_signals,
         "body_text": body_text,
     }

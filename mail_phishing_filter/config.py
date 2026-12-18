@@ -18,12 +18,15 @@ HISTORY_LOG_PATH = CONFIG_DIR / "history.jsonl"
 STATE_PATH = CONFIG_DIR / "scan_state.json"
 API_KEY_FILE = CONFIG_DIR / "api_key"
 KEYCHAIN_SERVICE = "mail-phishing-filter-gemini-api-key"
+DEFAULT_QUARANTINE_LOG_DIR = Path.home() / "Documents" / "AI隔離判定メール"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gemini-3.5-flash-lite",
     "junk_confidence_threshold": 0.85,
-    "suspicious_confidence_threshold": 0.60,
     "action_on_suspicious": "highlight",  # "highlight" | "junk" | "none"
+    "quarantine_mailbox_name": "AI隔離",
+    "quarantine_log_dir": str(DEFAULT_QUARANTINE_LOG_DIR),
+    "prompt_injection_guard_enabled": True,
     "timeout_seconds": 35,
     "max_body_chars": 2000,
     "max_links": 20,

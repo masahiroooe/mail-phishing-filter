@@ -188,10 +188,20 @@ if cfg_path.exists():
 
 conn = sqlite3.connect(str(db_path))
 rows = conn.execute("SELECT result_json FROM verdicts").fetchall()
+bad_trust_rows = []
+try:
+    bad_trust_rows = conn.execute("SELECT from_addr, aligned_domain FROM sender_trust WHERE bad_count > 0").fetchall()
+except Exception:
+    pass
 conn.close()
 
 ok_counts = Counter()
 bad_domains = set()
+for frm_t, dom_t in bad_trust_rows:
+    for cand in (dom_t, frm_t.rsplit("@", 1)[1] if "@" in str(frm_t or "") else ""):
+        c = _RE_CTRL.sub("", str(cand or "")).strip().lower()
+        if c:
+            bad_domains.add(c)
 for (rj,) in rows:
     try:
         d = json.loads(rj)
@@ -204,11 +214,12 @@ for (rj,) in rows:
     if not dom:
         continue
     verd = str(d.get("verdict", "")).lower()
-    if verd in ("phishing", "suspicious"):
+    dec = str(d.get("decision", "")).upper()
+    if verd in ("phishing", "suspicious") or dec == "NG":
         bad_domains.add(dom)
         continue
     auth = d.get("auth") or {}
-    if verd == "legitimate" and float(d.get("confidence", 0.0)) >= 0.95:
+    if (dec == "PASS" or verd == "legitimate") and float(d.get("confidence", 0.0)) >= 0.95:
         if auth.get("dmarc") == "pass" or auth.get("dkim") == "pass":
             ok_counts[dom] += 1
 
@@ -263,13 +274,14 @@ for line in hist_path.read_text(encoding="utf-8").splitlines():
     day = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
     act = "ERROR" if d.get("verdict") == "error" else d.get("recommended_action", d.get("action", "OK"))
     by_day.setdefault(day, Counter())[act] += 1
-    if act in ("JUNK", "SUSPICIOUS"):
+    if act in ("JUNK", "QUARANTINE", "SUSPICIOUS"):
         recent_flagged.append((
             datetime.datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
             act,
             safe_s(d.get("from", "")),
             safe_s(d.get("subject", ""))[:34],
             safe_s(d.get("reason", ""))[:50],
+            safe_s(d.get("quarantine_record_path", "")),
         ))
 
 print(f"=== 直近 {days} 日間の稼働実績 ===")
@@ -277,16 +289,18 @@ if not by_day:
     print("  （該当期間の判定履歴なし）")
 else:
     for day, c in sorted(by_day.items()):
-        print(f"  {day} | 迷惑メール: {c['JUNK']:3d}件 | 要確認: {c['SUSPICIOUS']:3d}件 | 安全: {c['OK']:4d}件 | エラー: {c['ERROR']:3d}件")
+        print(f"  {day} | 迷惑メール: {c['JUNK']:3d}件 | AI隔離: {c['QUARANTINE']:3d}件 | 要確認: {c['SUSPICIOUS']:3d}件 | 安全: {c['OK']:4d}件 | エラー: {c['ERROR']:3d}件")
 
-print("\n=== 直近の迷惑メール・要確認 振り分け一覧（最大15件） ===")
+print("\n=== 直近の迷惑メール・AI隔離・要確認 振り分け一覧（最大15件） ===")
 if not recent_flagged:
     print("  （該当なし）")
 else:
-    for ts_s, act, frm, subj, reason in recent_flagged[-15:]:
+    for ts_s, act, frm, subj, reason, qpath in recent_flagged[-15:]:
         print(f"  {ts_s} [{act:10s}] From: {frm} | {subj}")
         if reason:
             print(f"      理由: {reason}")
+        if qpath:
+            print(f"      記録先: {qpath}")
 
 if err_path.exists():
     err_lines = [l for l in err_path.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -321,6 +335,8 @@ for line in lines[-n:]:
     brand = f" [{safe_s(d['impersonated_brand'])}]" if d.get("impersonated_brand") else ""
     print(f"{ts} | {act:10s} ({conf:.2f}){brand} | From: {safe_s(d.get('from',''))} | {safe_s(d.get('subject',''))[:35]}")
     print(f"       理由: {safe_s(d.get('reason',''))}")
+    if d.get("quarantine_record_path"):
+        print(f"       記録先: {safe_s(d.get('quarantine_record_path'))}")
 PY
     ;;
 

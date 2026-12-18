@@ -26,13 +26,11 @@ from mail_phishing_filter.mail_applescript import (
     APPLY_ACCOUNT_ACTIONS_SCRIPT,
     DUMP_ACCOUNT_INBOX_SCRIPT,
     DUMP_SELECTED_SCRIPT,
-    LIST_ACCOUNTS_SCRIPT,
     PEEK_ACCOUNTS_SCRIPT,
     apply_actions_batched,
     dump_account_inbox,
     dump_selected_messages,
     is_mail_app_running,
-    list_accounts,
     load_scan_state,
     peek_accounts,
     save_scan_state,
@@ -50,7 +48,6 @@ __all__ = [
     "APPLY_ACCOUNT_ACTIONS_SCRIPT",
     "DUMP_ACCOUNT_INBOX_SCRIPT",
     "DUMP_SELECTED_SCRIPT",
-    "LIST_ACCOUNTS_SCRIPT",
     "PEEK_ACCOUNTS_SCRIPT",
     "STATE_PATH",
     "acquire_scan_lock",
@@ -312,7 +309,7 @@ def _run_scan(args: argparse.Namespace) -> int:
             if verbose:
                 print("\n前回スキャン以降の新着メールはありませんでした。")
             elif args.json:
-                print(json.dumps({"counts": {"JUNK": 0, "SUSPICIOUS": 0, "OK": 0, "ERROR": 0}, "results": []}, ensure_ascii=False))
+                print(json.dumps({"counts": {"JUNK": 0, "QUARANTINE": 0, "SUSPICIOUS": 0, "OK": 0, "ERROR": 0}, "results": []}, ensure_ascii=False))
             return 0
 
         mode_label = "本番適用モード（移動＋前回日時保存）" if not dry_run else "ドライラン（判定のみ・移動なし）"
@@ -344,7 +341,7 @@ def _run_scan(args: argparse.Namespace) -> int:
     newest_seen_by_account: dict[str, str] = {}
     seen_ids_at_newest: dict[str, list[str]] = {}
     account_had_error: set[str] = set(failed_accounts)
-    counts = {"JUNK": 0, "SUSPICIOUS": 0, "OK": 0, "ERROR": 0}
+    counts = {"JUNK": 0, "QUARANTINE": 0, "SUSPICIOUS": 0, "OK": 0, "ERROR": 0}
 
     for item, res in zip(valid_items, batch_results):
         rec_action = "ERROR" if res.get("verdict") == "error" else res.get("recommended_action", "OK")
@@ -367,7 +364,7 @@ def _run_scan(args: argparse.Namespace) -> int:
             elif recv == cur_max:
                 seen_ids_at_newest.setdefault(acc, []).append(item["id"])
 
-        if (not dry_run) and rec_action in ("JUNK", "SUSPICIOUS") and acc:
+        if (not dry_run) and rec_action in ("JUNK", "SUSPICIOUS", "QUARANTINE") and acc:
             pending_actions.setdefault(acc, []).append((item["id"], rec_action))
 
     applied_status_map: dict[tuple[str, str], str] = {}
@@ -377,6 +374,7 @@ def _run_scan(args: argparse.Namespace) -> int:
                 pending_actions,
                 search_window=max(args.limit * 2, 50),
                 order_hints=order_hints,
+                quarantine_mailbox=str(cfg.get("quarantine_mailbox_name", "AI隔離")),
             )
         except Exception as exc:
             print(f"{_now_str()} [ERROR] 振り分け適用エラー: {exc}", file=sys.stderr)
@@ -398,10 +396,12 @@ def _run_scan(args: argparse.Namespace) -> int:
             "subject": res.get("subject", ""),
             "recommended_action": rec_action,
             "applied_status": applied_status,
+            "decision": res.get("decision"),
             "verdict": res.get("verdict"),
             "confidence": res.get("confidence"),
             "impersonated_brand": res.get("impersonated_brand"),
             "reason": res.get("reason"),
+            "quarantine_record_path": res.get("quarantine_record_path"),
             "cached": res.get("cached", False),
         }
         results.append(entry)
@@ -409,6 +409,7 @@ def _run_scan(args: argparse.Namespace) -> int:
         if verbose:
             badge = {
                 "JUNK": "[迷惑メール]",
+                "QUARANTINE": "[AI隔離]    ",
                 "SUSPICIOUS": "[要確認]    ",
                 "OK": "[安全]      ",
                 "ERROR": "[エラー]    ",
@@ -424,6 +425,8 @@ def _run_scan(args: argparse.Namespace) -> int:
                     f"    理由: {entry['reason']}"
                     + (f" -> {applied_status}" if not dry_run else "")
                 )
+                if entry.get("quarantine_record_path"):
+                    print(f"    記録先: {entry['quarantine_record_path']}")
 
     updated_accounts: list[tuple[str, str]] = []
     if should_save_state and not args.selected:
@@ -448,10 +451,20 @@ def _run_scan(args: argparse.Namespace) -> int:
             if e["recommended_action"] == "JUNK"
             and e["applied_status"] in ("MOVED_TO_JUNK", "MARKED_JUNK_ONLY")
         ]
+        moved_quarantine = [
+            e
+            for e in results
+            if e["recommended_action"] == "QUARANTINE"
+            and e["applied_status"] in ("MOVED_TO_QUARANTINE", "QUARANTINED_TO_JUNK_FALLBACK")
+        ]
         if moved_junk:
             sample = moved_junk[0]
             msg = f"{len(moved_junk)}通を迷惑メールへ移動（例: {sample['subject'][:28]}）"
             send_macos_notification("AIフィッシング自動振り分け", msg)
+        if moved_quarantine:
+            sample = moved_quarantine[0]
+            msg = f"{len(moved_quarantine)}通をAI隔離へ移動（例: {sample['subject'][:28]}）"
+            send_macos_notification("AI隔離（異常応答・インジェクション検知）", msg)
 
     if args.json:
         print(
@@ -467,8 +480,8 @@ def _run_scan(args: argparse.Namespace) -> int:
         )
     elif verbose:
         print(
-            f"\n集計: 迷惑メール判定={counts['JUNK']}件 / 要確認={counts['SUSPICIOUS']}件 / "
-            f"安全={counts['OK']}件 / エラー={counts['ERROR']}件"
+            f"\n集計: 迷惑メール判定={counts['JUNK']}件 / AI隔離={counts['QUARANTINE']}件 / "
+            f"要確認={counts['SUSPICIOUS']}件 / 安全={counts['OK']}件 / エラー={counts['ERROR']}件"
         )
         if updated_accounts:
             print("次回スキャン基準日時（保存済み）:")
@@ -476,7 +489,7 @@ def _run_scan(args: argparse.Namespace) -> int:
                 print(f"  - {acc_name}: {newest_iso} 以降")
         elif dry_run:
             print("※ ドライランのため移動・前回日時の更新は行っていません。")
-            if counts["JUNK"] > 0 or counts["SUSPICIOUS"] > 0:
+            if counts["JUNK"] > 0 or counts["SUSPICIOUS"] > 0 or counts["QUARANTINE"] > 0:
                 print("→ 問題なければ `python3 scan_inbox.py --apply` で振り分け＋前回日時を保存できます。")
     return 0
 

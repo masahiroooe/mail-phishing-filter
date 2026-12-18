@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import datetime
+import errno
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, Iterator
 
-from .config import CACHE_DB_PATH, HISTORY_LOG_PATH
+from .config import CACHE_DB_PATH, DEFAULT_QUARANTINE_LOG_DIR, HISTORY_LOG_PATH
+
+_RE_UNSAFE_FILENAME_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]+')
+_RE_INVISIBLE_FILENAME_CHARS = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u061c\u180e\U000e0000-\U000e007f]+"
+)
+_RE_MULTI_SPACE = re.compile(r"\s+")
+_RE_MULTI_UNDERSCORE = re.compile(r"_+")
 
 
 def _chmod_safe(path: Path, mode: int) -> None:
@@ -364,3 +374,79 @@ def append_history_batch(
             trim_text_log(log_path, max_lines=max_entries)
     except Exception:
         pass
+
+
+def sanitize_filename_from_subject(subject: str, max_bytes: int = 160) -> str:
+    """メール件名からパストラバーサルや禁止文字を除去した安全なファイル名（拡張子なし）を作る。"""
+    cleaned = _RE_INVISIBLE_FILENAME_CHARS.sub("", str(subject or ""))
+    cleaned = _RE_UNSAFE_FILENAME_CHARS.sub("_", cleaned)
+    cleaned = _RE_MULTI_SPACE.sub(" ", cleaned)
+    cleaned = _RE_MULTI_UNDERSCORE.sub("_", cleaned)
+    cleaned = cleaned.strip(" ._")
+    if not cleaned or cleaned in (".", ".."):
+        return "件名なし"
+
+    # UTF-8 バイト長を上限内に安全に収める（APFS 255B制限・連番サフィックス余白確保）
+    out_chars: list[str] = []
+    used_bytes = 0
+    for ch in cleaned:
+        ch_len = len(ch.encode("utf-8"))
+        if used_bytes + ch_len > max_bytes:
+            break
+        out_chars.append(ch)
+        used_bytes += ch_len
+    result = "".join(out_chars).strip(" ._")
+    return result or "件名なし"
+
+
+def save_quarantine_record(
+    record: dict[str, Any],
+    subject: str,
+    base_dir: Path | str | None = None,
+    *,
+    now: datetime.datetime | None = None,
+) -> Path | None:
+    """AI隔離判定の詳細・生レスポンスを日別フォルダ配下へ件名ごとのJSONファイルとして安全に保存する。"""
+    try:
+        root = Path(base_dir).expanduser() if base_dir else DEFAULT_QUARANTINE_LOG_DIR
+        dt = now or datetime.datetime.now()
+        day_dir = root / dt.strftime("%Y-%m-%d")
+        root.mkdir(parents=True, exist_ok=True)
+        _chmod_safe(root, 0o700)
+        day_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_safe(day_dir, 0o700)
+
+        resolved_day_dir = day_dir.resolve()
+        stem = sanitize_filename_from_subject(subject)
+        payload = json.dumps(
+            {"recorded_at": dt.strftime("%Y-%m-%d %H:%M:%S"), **record},
+            ensure_ascii=False,
+            indent=2,
+        ) + "\n"
+        payload_bytes = payload.encode("utf-8")
+
+        for seq in range(1, 1000):
+            filename = f"{stem}.json" if seq == 1 else f"{stem}_{seq}.json"
+            candidate = day_dir / filename
+            if candidate.resolve().parent != resolved_day_dir:
+                return None
+            try:
+                fd = os.open(
+                    str(candidate),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except OSError as exc:
+                if exc.errno == errno.EEXIST:
+                    continue
+                return None
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload_bytes)
+                _chmod_safe(candidate, 0o600)
+                return candidate
+            except Exception:
+                return None
+    except Exception:
+        return None
+    return None

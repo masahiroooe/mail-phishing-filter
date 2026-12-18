@@ -52,34 +52,6 @@ on findInboxMailbox(acc)
 end findInboxMailbox
 '''
 
-LIST_ACCOUNTS_SCRIPT = r'''
-on run argv
-	set outLines to {}
-	tell application "Mail"
-		repeat with acc in accounts
-			set isEnabled to true
-			try
-				set isEnabled to enabled of acc
-			end try
-			if isEnabled then
-				set accName to name of acc
-				set accAddrs to ""
-				try
-					set AppleScript's text item delimiters to ","
-					set accAddrs to (email addresses of acc) as text
-					set AppleScript's text item delimiters to ""
-				end try
-				set end of outLines to (accName & tab & accAddrs)
-			end if
-		end repeat
-	end tell
-	set AppleScript's text item delimiters to linefeed
-	set res to outLines as text
-	set AppleScript's text item delimiters to ""
-	return res
-end run
-'''
-
 # Phase A: 1回の osascript 起動で全有効アカウントの最新1通 (id, date received) のみを超軽量確認
 # 並び順 (front/back) をキャッシュ済みのアカウントは message -1 への問い合わせ自体を省略する
 PEEK_ACCOUNTS_SCRIPT = _AS_HELPERS + r'''
@@ -335,6 +307,8 @@ on run argv
 	set specStr to item 3 of argv
 	set knownOrder to ""
 	if (count of argv) >= 4 then set knownOrder to item 4 of argv
+	set quarantineName to "AI隔離"
+	if (count of argv) >= 5 and (item 5 of argv) is not "" then set quarantineName to item 5 of argv
 	if specStr is "" then return ""
 
 	set pairs to my splitText(specStr, ",")
@@ -368,6 +342,36 @@ on run argv
 				try
 					set targetJunk to junk mailbox
 				end try
+			end if
+
+			set hasQuarantineAction to false
+			repeat with actVal in wantedActions
+				if (actVal as text) is "QUARANTINE" then
+					set hasQuarantineAction to true
+					exit repeat
+				end if
+			end repeat
+
+			set targetQuarantine to missing value
+			if hasQuarantineAction then
+				try
+					set targetQuarantine to mailbox quarantineName of acc
+				end try
+				if targetQuarantine is missing value then
+					try
+						set targetQuarantine to make new mailbox with properties {name:quarantineName} at end of mailboxes of acc
+					end try
+				end if
+				if targetQuarantine is missing value then
+					try
+						set targetQuarantine to mailbox quarantineName
+					end try
+				end if
+				if targetQuarantine is missing value then
+					try
+						set targetQuarantine to make new mailbox with properties {name:quarantineName}
+					end try
+				end if
 			end if
 
 			set newestAtFront to true
@@ -429,6 +433,18 @@ on run argv
 							set end of statusLines to (idStr & tab & "MOVED_TO_JUNK")
 						else
 							set end of statusLines to (idStr & tab & "MARKED_JUNK_ONLY")
+						end if
+					else if actionCode is "QUARANTINE" then
+						if targetQuarantine is not missing value then
+							move targetMsg to targetQuarantine
+							set end of statusLines to (idStr & tab & "MOVED_TO_QUARANTINE")
+						else if targetJunk is not missing value then
+							set junk mail status of targetMsg to true
+							move targetMsg to targetJunk
+							set end of statusLines to (idStr & tab & "QUARANTINED_TO_JUNK_FALLBACK")
+						else
+							set background color of targetMsg to red
+							set end of statusLines to (idStr & tab & "QUARANTINE_FALLBACK_HIGHLIGHT")
 						end if
 					else if actionCode is "SUSPICIOUS" then
 						set background color of targetMsg to orange
@@ -552,16 +568,6 @@ def run_osascript(script: str, args: list[str], timeout: int = 300) -> str:
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"osascript failed (code {proc.returncode})")
     return proc.stdout.strip()
-
-
-def list_accounts() -> list[tuple[str, str]]:
-    raw = run_osascript(LIST_ACCOUNTS_SCRIPT, [], timeout=30)
-    accounts: list[tuple[str, str]] = []
-    for line in raw.splitlines():
-        parts = line.split("\t")
-        if parts and parts[0]:
-            accounts.append((parts[0], parts[1] if len(parts) > 1 else ""))
-    return accounts
 
 
 def parse_peek_lines(raw: str) -> list[dict[str, str]]:
@@ -688,22 +694,34 @@ def dump_selected_messages(out_dir: str, max_source_bytes: int = 1048576) -> lis
     )
 
 
+_ALLOWED_MAIL_ACTIONS = frozenset({"JUNK", "SUSPICIOUS", "QUARANTINE"})
+
+
 def apply_actions_batched(
     actions_by_account: dict[str, list[tuple[str, str]]],
     search_window: int,
     order_hints: dict[str, str] | None = None,
+    quarantine_mailbox: str = "AI隔離",
 ) -> dict[tuple[str, str], str]:
     """アカウントごとに1回の osascript 起動で複数アクションをまとめて適用する。"""
     status_map: dict[tuple[str, str], str] = {}
     hints = order_hints or {}
+    q_name = (quarantine_mailbox or "AI隔離").replace("\n", "").replace("\r", "").strip() or "AI隔離"
     for acc_name, pairs in actions_by_account.items():
         if not acc_name or not pairs:
             continue
-        spec_str = ",".join(f"{mid}:{act}" for mid, act in pairs)
+        safe_pairs = [
+            (str(mid), str(act))
+            for mid, act in pairs
+            if str(mid).isdigit() and str(act) in _ALLOWED_MAIL_ACTIONS
+        ]
+        if not safe_pairs:
+            continue
+        spec_str = ",".join(f"{mid}:{act}" for mid, act in safe_pairs)
         known_order = hints.get(acc_name, "")
         raw = run_osascript(
             APPLY_ACCOUNT_ACTIONS_SCRIPT,
-            [acc_name, str(search_window), spec_str, known_order],
+            [acc_name, str(search_window), spec_str, known_order, q_name],
             timeout=180,
         )
         for line in raw.splitlines():

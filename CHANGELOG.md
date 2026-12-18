@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-18
+
+### Security
+- **メール入力の事前クレンジング＆プロンプトインジェクション検知**: 不可視文字（Unicodeタグ文字・ゼロ幅文字・Bidi Override）、LLM特殊境界トークン、HTML非表示要素（`display:none` / `visibility:hidden` / `opacity:0` / `font-size:0` / 白文字等）を本文から分離・クレンジングし、明確なプロンプトインジェクション兆候を検知したメールは AI へ渡さず即座に `AI隔離` へ振り分け（送信者信頼プロファイル `sender_trust` も自動降格）。
+- **ランダム境界タグによるプロンプト分離**: Gemini API 送信時に毎回ランダムな `<UNTRUSTED_EMAIL_DATA_...>` タグでメールデータを隔離し、タグ内命令の無視およびインジェクション試行時の `NG` 判定をシステム指示で厳格化。
+- **HTML / Plaintext 乖離対策**: `text/plain` に無害文・`text/html` に詐欺文を仕込むフィルタ回避手法を検知し、HTML 本文を含めて解析・警告付与。
+- **厳格な `PASS` / `NG` 2値バリデーション＋フェイルクローズ隔離**: AI の判定スキーマを `decision: "PASS" | "NG"` の2値へ刷新（`NG` 判定時は検証用の理由・根拠を保持、`PASS` 時はクリーン化）。`PASS`/`NG` 以外の応答・JSON破損・空応答・型異常・範囲外/`NaN` 確信度・バッチ応答欠落/重複はすべてキャッシュせず `QUARANTINE`（AI隔離）へ振り分け。
+- **AppleScript アクション引数の厳密検証**: `apply_actions_batched` でメッセージID（数値のみ）とアクションコード（`JUNK` / `SUSPICIOUS` / `QUARANTINE` のみ）をホワイトリスト検証。
+
+### Added
+- **Mail.app「AI隔離」メールボックス自動移動＆日別・件名別レスポンス保存**: `QUARANTINE` 対象メールを Mail.app の `AI隔離` メールボックスへ移動（未作成時は自動作成、不可時は迷惑メールへフォールバック）し、AI 生レスポンス・隔離理由を `~/Documents/AI隔離判定メール/YYYY-MM-DD/<サニタイズ済みSubject>.json`（`700`/`600` 権限、`O_CREAT|O_EXCL` 原子的作成、同名連番回避、APIキー `<REDACTED>` マスク付き）へ保存。
+- `config.json` に `quarantine_mailbox_name`, `quarantine_log_dir`, `prompt_injection_guard_enabled` を追加（未使用となった `suspicious_confidence_threshold` や旧 `list_accounts` 等も整理）。
+- `./setup.sh stats` / `logs` の AI隔離件数・記録先パス表示、および `suggest-whitelist` での隔離・悪性送信者除外に対応。
+- コードレビュー・再検証ガイド（`docs/code-review-guide.md`）、自動品質チェックスクリプト（`scripts/verify_repo.py`）、および AIエージェント自動参照ルール（`AGENTS.md`）を整備。
+- クレンジング・非表示HTML・プロンプトインジェクション即隔離・送信者信頼降格・`PASS`/`NG` 以外レスポンス隔離・日別/件名別ファイル保存・パストラバーサル耐性・HTML乖離・旧キャッシュ無視のユニットテストを追加（計41件）。
+
 ## [1.1.0] - 2026-12-04
 
 ### Performance
